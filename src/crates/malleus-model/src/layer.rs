@@ -2,8 +2,8 @@
 //! hyper-connections/PLE around them. The per-family mixers come from `qwen35` and `ling3`.
 
 use anyhow::{Context, Result, bail};
+use malleus_device::{DeviceBuffer, Stream};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{DeviceBuffer, Stream};
 
 use crate::config::{Config, Family, MixerKind, MoeConfig};
 use crate::qwen4exp::{Hc, Indexer, Ple, load_hc};

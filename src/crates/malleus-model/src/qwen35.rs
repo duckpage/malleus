@@ -2,7 +2,7 @@
 //! YaRN rotation table. Qwen3.8-Flash-Next builds on these (`crate::qwen4exp`).
 
 use anyhow::{Context, Result, bail, ensure};
-use malleus_hip::{Arg, DeviceBuffer, Stream};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 use serde_json::Value;
 
 use crate::config::{Config, MixerKind};

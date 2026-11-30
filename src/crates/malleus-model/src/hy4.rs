@@ -6,8 +6,8 @@
 //! structs below rather than in `Layer`, and `Model::forward` hands over to this module once it lands.
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{Arg, DeviceBuffer};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{Arg, DeviceBuffer};
 use serde_json::Value;
 
 use crate::config::{Config, Family, Hy4Config, Hy4Engram, MixerKind};
@@ -436,7 +436,7 @@ impl Table {
             .context("engram table: no scale handle")?
             .reopened();
         if let Some((f, _, _)) = file.range(0, 0) {
-            malleus_hip::file_hint::random(f);
+            malleus_device::file_hint::random(f);
         }
         Ok(Table {
             file: std::sync::Arc::new(file),
@@ -1028,7 +1028,7 @@ pub(crate) fn session_bytes(c: &Config, ctx: usize) -> u64 {
 /// An RMSNorm applied with the weight as stored (`w * x`, no `1 +`): what every Hy4 norm is.
 fn rmsnorm_raw(
     model: &crate::engine::Model,
-    st: &malleus_hip::Stream,
+    st: &malleus_device::Stream,
     out: &DeviceBuffer,
     x: &DeviceBuffer,
     w: &DeviceBuffer,
@@ -1459,7 +1459,7 @@ fn moe(
                    k: usize,
                    gu: bool|
          -> Result<()> {
-            let mut a: Vec<malleus_hip::Arg> = vec![
+            let mut a: Vec<malleus_device::Arg> = vec![
                 out.into(),
                 x.into(),
                 (&w.0).into(),
@@ -1475,7 +1475,7 @@ fn moe(
             a.push(n.into());
             a.push(k.into());
             if gu {
-                a.push(malleus_hip::Arg::U64(0));
+                a.push(malleus_device::Arg::U64(0));
             }
             model
                 .k

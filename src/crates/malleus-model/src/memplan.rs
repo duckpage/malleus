@@ -4,7 +4,7 @@
 //! allocator evicts the page cache, the model streams from disk while the GPU waits, and a host that
 //! also runs a desktop can spend minutes at full CPU with no output. The three terms that dominate are
 //! the weights (exact, from the file), the per-session state (exact, from the config) and the working
-//! set of a chunk (an estimate: it is printed measured after loading, see `malleus_hip::mem_get_info`).
+//! set of a chunk (an estimate: it is printed measured after loading, see `malleus_device::mem_get_info`).
 //!
 //! So `serve`, `run` and `bench` compute this first and refuse with a number instead of dying inside
 //! `hipMalloc`. `MALLEUS_MEM_IGNORE=1` skips the refusal.
@@ -399,7 +399,7 @@ pub struct Usage {
     pub weights: u64,
     pub session: u64,
     pub sessions: usize,
-    /// What the check keeps free for the chunk's activations and scratch; `malleus_hip::mem_get_info`
+    /// What the check keeps free for the chunk's activations and scratch; `malleus_device::mem_get_info`
     /// prints what the run actually took.
     pub reserve: u64,
     /// RAM left to the host for the page cache of the tables read from disk (0 for a model without one).

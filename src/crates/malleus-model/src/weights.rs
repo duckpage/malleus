@@ -2,8 +2,8 @@
 //! stacked/fused copies the prefill runs on.
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{DeviceBuffer, Stream};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{DeviceBuffer, Stream};
 
 pub(crate) const WMMA_MIN_TOKENS: usize = 8;
 /// Up to this many tokens the decode weights are read once by a GEMV for all tokens (speculative verify).

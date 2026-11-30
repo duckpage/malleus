@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use malleus_hip::{Kernel, Module};
+use malleus_device::{Kernel, Module};
 use std::collections::HashMap;
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -344,6 +344,22 @@ pub struct Kernels {
 impl Kernels {
     pub fn load(arch: &str) -> Result<Self> {
         let mut map = HashMap::new();
+        // On the CPU there is no code object per arch: the functions are the dispatcher's, and a kernel that has
+        // no implementation yet is not registered (launching it then fails naming it, instead of at load time).
+        if malleus_device::active() == malleus_device::Kind::Cpu {
+            let m = Module::load(&[])?;
+            for (_, names) in KERNEL_NAMES {
+                for n in *names {
+                    if malleus_device::has_kernel(n) {
+                        map.insert(*n, m.function(n)?);
+                    }
+                }
+            }
+            return Ok(Kernels {
+                arch: "cpu".to_string(),
+                map,
+            });
+        }
         for (module, names) in KERNEL_NAMES {
             let obj = KERNEL_OBJECTS
                 .iter()
@@ -367,14 +383,14 @@ impl Kernels {
 
 /// Picks the single supported GPU visible to the process and makes it current.
 pub fn select_device() -> Result<String> {
-    let devs = malleus_hip::devices().context("HIP init failed: check /dev/kfd and the render node")?;
+    let devs = malleus_device::devices().context("HIP init failed: check /dev/kfd and the render node")?;
     let ok: Vec<_> = devs
         .iter()
         .filter(|d| SUPPORTED_ARCHS.contains(&d.arch.as_str()))
         .collect();
     match ok.as_slice() {
         [d] => {
-            malleus_hip::set_device(d.index)?;
+            malleus_device::set_device(d.index)?;
             Ok(d.arch.clone())
         }
         [] => bail!(

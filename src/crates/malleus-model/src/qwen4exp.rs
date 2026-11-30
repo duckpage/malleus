@@ -2,8 +2,8 @@
 //! indexer. Everything else is the Qwen3.5 graph (`crate::qwen35`).
 
 use anyhow::{Context, Result, ensure};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{Arg, DeviceBuffer, Stream};
 use serde_json::Value;
 
 use crate::config::{Config, HcConfig, IndexerConfig, PleConfig};
@@ -156,7 +156,7 @@ impl NgramTable {
                 .reopened(),
         );
         if let Some((f, _, _)) = file.range(0, 0) {
-            malleus_hip::file_hint::random(f);
+            malleus_device::file_hint::random(f);
         }
         if std::env::var("MALLEUS_NGRAM_WARM").is_ok_and(|v| v == "1") {
             // Read the table once in the background so the first lookups hit the page cache. Off by default: with the
@@ -244,7 +244,7 @@ impl NgramTable {
         let rb = self.dim + 4;
         for id in self.row_ids(ctx, tokens) {
             if let Some((f, offset, len)) = self.file.range(id * rb, rb) {
-                malleus_hip::file_hint::will_need(f, offset, len);
+                malleus_device::file_hint::will_need(f, offset, len);
             }
         }
     }

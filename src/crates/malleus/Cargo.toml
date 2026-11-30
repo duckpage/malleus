@@ -4,12 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["hip"]
+hip = ["malleus-device/hip", "malleus-model/hip", "malleus-sched/hip"]
+cpu = ["malleus-device/cpu", "malleus-model/cpu", "malleus-sched/cpu"]
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-malleus-hip.workspace = true
+malleus-device.workspace = true
 malleus-gguf.workspace = true
 malleus-model.workspace = true
 malleus-chat.workspace = true

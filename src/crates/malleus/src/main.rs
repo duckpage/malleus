@@ -634,11 +634,11 @@ fn load_model(path: &Path) -> Result<Model> {
         m.weight_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
     );
-    let (free, total) = malleus_hip::mem_get_info().unwrap_or((0, 0));
+    let (free, total) = malleus_device::mem_get_info().unwrap_or((0, 0));
     eprintln!(
         "memory: {:.1} GB live on the device (peak {:.1}), GTT {:.1} GB free of {:.1}",
-        malleus_hip::device_bytes_live() as f64 / 1e9,
-        malleus_hip::device_bytes_peak() as f64 / 1e9,
+        malleus_device::device_bytes_live() as f64 / 1e9,
+        malleus_device::device_bytes_peak() as f64 / 1e9,
         free as f64 / 1e9,
         total as f64 / 1e9
     );
@@ -2178,7 +2178,7 @@ fn run(
 }
 
 fn bench_bw(gb: f64) -> Result<()> {
-    use malleus_hip::{Arg, DeviceBuffer, Event, Stream};
+    use malleus_device::{Arg, DeviceBuffer, Event, Stream};
     let arch = select_device()?;
     let k = Kernels::load(&arch)?;
     let bytes = (gb * 1e9) as usize / 16 * 16;
@@ -2476,7 +2476,7 @@ fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> R
 }
 
 fn kernel_test() -> Result<()> {
-    use malleus_hip::{Arg, DeviceBuffer, Stream};
+    use malleus_device::{Arg, DeviceBuffer, Stream};
     let arch = select_device()?;
     let k = Kernels::load(&arch)?;
     let s = Stream::null();
@@ -3605,8 +3605,8 @@ fn kernel_test() -> Result<()> {
 /// The prefill attention: the fp32 tile against the WMMA one on the same rows, then the cache-reading tile against the
 /// last rows of a run that carried the same keys in its own buffers. The WMMA kernels read Q, K and V through fp16, so
 /// the two differ by that rounding and by nothing else.
-fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut() -> f32) -> Result<()> {
-    use malleus_hip::DeviceBuffer;
+fn inkling2_attn_ab(k: &Kernels, s: &malleus_device::Stream, rnd: &mut impl FnMut() -> f32) -> Result<()> {
+    use malleus_device::DeviceBuffer;
     let (heads, nkv, dim, d_rel, extent) = (24usize, 8usize, 128usize, 16usize, 1024usize);
     let verbose = std::env::var_os("MALLEUS_ATTN_AB_VERBOSE").is_some();
     let timed = std::env::var_os("MALLEUS_ATTN_AB_TIME").is_some();
@@ -3616,7 +3616,7 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
     #[allow(clippy::too_many_arguments)]
     fn tile(
         k: &Kernels,
-        s: &malleus_hip::Stream,
+        s: &malleus_device::Stream,
         name: &str,
         out: &DeviceBuffer,
         q: &DeviceBuffer,
@@ -3951,6 +3951,8 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
 }
 
 fn main() -> Result<()> {
+    // One backend per process: `MALLEUS_DEVICE=cpu|hip` picks it, otherwise the build's default (the `hip` feature).
+    malleus_device::init_from_env()?;
     let cli = Cli::parse();
     let dir = cli.dir.as_deref();
     match cli.cmd {
@@ -3963,10 +3965,10 @@ fn main() -> Result<()> {
         Cmd::Verify { model, remote } => models::verify(&models::Layout::resolve(dir)?, model.as_deref(), remote)?,
         Cmd::Prune => models::prune(&models::Layout::resolve(dir)?)?,
         Cmd::Devices => {
-            for d in malleus_hip::devices()? {
+            for d in malleus_device::devices()? {
                 println!("{} {} {}", d.index, d.arch, d.name);
             }
-            let (f, t) = malleus_hip::mem_info()?;
+            let (f, t) = malleus_device::mem_info()?;
             println!("memory: {:.1} GB free / {:.1} GB", f as f64 / 1e9, t as f64 / 1e9);
         }
         Cmd::BenchBw { gb } => bench_bw(gb)?,

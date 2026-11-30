@@ -9,8 +9,8 @@
 //! This module holds the geometry and the map; the loader and the forward are the next increment.
 
 use anyhow::{Context, Result, ensure};
+use malleus_device::DeviceBuffer;
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::DeviceBuffer;
 use serde_json::Value;
 
 use crate::config::{Config, Family, Inkling2Config, Inkling2Mtp, Inkling2Vision, MixerKind, MoeConfig};
@@ -1392,7 +1392,7 @@ pub fn mtp_map(c: &Config) -> Result<Vec<Expected>> {
 
 use crate::engine::Model;
 use crate::kernels::Kernels;
-use malleus_hip::{Arg, Stream};
+use malleus_device::{Arg, Stream};
 
 fn f32s(n: usize) -> Result<DeviceBuffer> {
     Ok(DeviceBuffer::alloc(n * 4)?)
@@ -1841,7 +1841,7 @@ fn ring_holds(ring: usize, rows: usize, window: usize, behind: usize) -> bool {
 /// is what `crate::hy4::new_session` leaves for the same reason: the field is not optional and the batching paths that
 /// read it are the ones this family does not take (`Model::can_batch` is false for a looped stack).
 pub(crate) fn new_session(model: &crate::engine::Model, max_ctx: usize) -> Result<crate::session::Session> {
-    let asked = malleus_hip::alloc_ledger_bytes;
+    let asked = malleus_device::alloc_ledger_bytes;
     let before = asked();
     let cache = Cache::new(model, max_ctx)?;
     if before > 0 {

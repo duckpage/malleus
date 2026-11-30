@@ -19,8 +19,8 @@
 use crate::kernels::Kernels;
 use crate::weights::{Linear, Weights};
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::DeviceBuffer;
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::DeviceBuffer;
 use serde_json::Value;
 
 /// `dflash_config` plus the transformer geometry, from the draft's `config.json`.

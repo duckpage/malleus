@@ -2,7 +2,7 @@
 //! forward, and the snapshots a scheduler pools.
 
 use anyhow::{Result, ensure};
-use malleus_hip::{Arg, DeviceBuffer, Stream};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 
 /// Per-sequence state: KV cache for attention layers, conv + recurrent state for DeltaNet layers.
 pub struct Session {
