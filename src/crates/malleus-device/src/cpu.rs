@@ -146,6 +146,28 @@ pub fn window(addr: u64, bytes: usize, what: &str) -> Result<Buf> {
     )))
 }
 
+/// The window as typed slices: the buffers are 64-byte aligned, so a kernel reads floats and u16 scales without
+/// reconstructing every value from four bytes (that decoding was 5x the cost of the arithmetic it fed).
+pub fn window_f32(addr: u64, len: usize, what: &str) -> Result<Buf> {
+    let b = window(addr, len * 4, what)?;
+    if b.addr() % 4 != 0 {
+        return Err(DeviceError::new(format!(
+            "{what}: pointer 0x{addr:x} is not 4-byte aligned"
+        )));
+    }
+    Ok(b)
+}
+
+pub fn window_u16(addr: u64, len: usize, what: &str) -> Result<Buf> {
+    let b = window(addr, len * 2, what)?;
+    if b.addr() % 2 != 0 {
+        return Err(DeviceError::new(format!(
+            "{what}: pointer 0x{addr:x} is not 2-byte aligned"
+        )));
+    }
+    Ok(b)
+}
+
 pub fn touches(addr: u64, bytes: usize) -> bool {
     window(addr, bytes, "probe").is_ok()
 }
@@ -312,39 +334,74 @@ fn gemv_mls4(a: &mut Args) -> Result<()> {
     a.done()?;
     let (n, k) = (n.max(0) as usize, k.max(0) as usize);
     let groups = k / 128;
-    let x = window(xr, k * 4, "kernel `gemv_mls4`, argument 1 (xr)")?;
+    let x = window_f32(xr, k, "kernel `gemv_mls4`, argument 1 (xr)")?;
     let w = window(q, n * (k / 2), "kernel `gemv_mls4`, argument 2 (q)")?;
-    let s = window(sc, n * groups * 2, "kernel `gemv_mls4`, argument 3 (sc)")?;
-    let y = window(out, n * 4, "kernel `gemv_mls4`, argument 0 (out)")?;
+    let s = window_u16(sc, n * groups, "kernel `gemv_mls4`, argument 3 (sc)")?;
+    let y = window_f32(out, n, "kernel `gemv_mls4`, argument 0 (out)")?;
     // SAFETY: every window above is live and sized for the loop below; `t` is 1 on the decode path, and a
     // multi-token launch is the GEMM the CPU does not have yet.
-    let (x, w, s) = unsafe { (x.as_slice(), w.as_slice(), s.as_slice()) };
-    let xf = |i: usize| f32::from_le_bytes([x[i * 4], x[i * 4 + 1], x[i * 4 + 2], x[i * 4 + 3]]);
+    // SAFETY: windows are live and 4/2-byte aligned (checked); the kernel does not outlive them.
+    let (x, w, s) = unsafe {
+        (
+            std::slice::from_raw_parts(x.addr() as *const f32, k),
+            w.as_slice(),
+            std::slice::from_raw_parts(s.addr() as *const u16, n * groups),
+        )
+    };
     if t != 1 {
         return Err(DeviceError::new(format!(
             "kernel `gemv_mls4`: T={t}, the CPU implementation carries the one-token decode path only"
         )));
     }
     // SAFETY: the output window is live and sized `n` floats.
-    let y = unsafe { y.as_mut_slice() };
+    // SAFETY: the output window is live, aligned and sized `n` floats.
+    let y = unsafe { std::slice::from_raw_parts_mut(y.addr() as *mut f32, n) };
     for row in 0..n {
-        let mut acc = 0f64;
-        let rowq = &w[row * (k / 2)..row * (k / 2) + k / 2];
-        let rowsc = &s[row * groups * 2..row * groups * 2 + groups * 2];
-        for kk in 0..k {
-            let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
-            let scale = f16_bits(u16::from_le_bytes([rowsc[(kk / 128) * 2], rowsc[(kk / 128) * 2 + 1]]));
-            acc += f64::from(code as i32 - 8) * f64::from(scale) * f64::from(xf(kk));
-        }
-        let at = row * 4;
-        let prev = if accumulate != 0 {
-            f32::from_le_bytes([y[at], y[at + 1], y[at + 2], y[at + 3]])
-        } else {
-            0.0
-        };
-        y[at..at + 4].copy_from_slice(&(prev + acc as f32).to_le_bytes());
+        let acc = row_mls4(
+            &w[row * (k / 2)..row * (k / 2) + k / 2],
+            &s[row * groups..(row + 1) * groups],
+            x,
+            k,
+            groups,
+        );
+        y[row] = if accumulate != 0 { y[row] + acc } else { acc };
     }
     Ok(())
+}
+
+/// One row of the decode GEMV: `sum_k (code - 8) * scale(k/128) * x[k]`.
+///
+/// The scale is hoisted out of the inner loop (it changes once every 128 weights) and four partial sums run
+/// together, so the inner loop is a plain multiply-add over contiguous memory: on aarch64 that is what LLVM turns
+/// into NEON without hand-written intrinsics, and it is the shape the GPU kernel has too.
+fn row_mls4(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usize) -> f32 {
+    let mut total = 0f32;
+    for (g, &sc) in rowsc.iter().enumerate().take(groups) {
+        let scale = f16_bits(sc);
+        let base = g * 128;
+        let mut acc = [0f32; 4];
+        let mut i = 0;
+        while i + 4 <= 128 {
+            for (lane, slot) in acc.iter_mut().enumerate() {
+                let kk = base + i + lane;
+                let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
+                *slot += (f32::from(code) - 8.0) * x[kk];
+            }
+            i += 4;
+        }
+        total += (acc[0] + acc[1] + acc[2] + acc[3]) * scale;
+    }
+    // A row whose length is not a multiple of 128 (never in this format) still has to add its tail.
+    let done = groups * 128;
+    if done < k {
+        let mut tail = 0f32;
+        for kk in done..k {
+            let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
+            tail += (f32::from(code) - 8.0) * x[kk];
+        }
+        total += tail * f16_bits(rowsc[groups]);
+    }
+    total
 }
 
 /// fp16 -> fp32 without a crate: the scales are the only half values in the format.
