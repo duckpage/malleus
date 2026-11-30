@@ -190,12 +190,23 @@ fn note_free(bytes: usize) {
     LIVE.fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Bytes the active backend holds live. On the CPU it is this crate's ledger (one entry per allocation, released
+/// when the last view of it dies); on the GPU it is `malleus-hip`'s, because that is where the allocations are —
+/// keeping a second, empty counter here made the engine print `0.0 GB live` after loading a 15 GB model.
 pub fn device_bytes_live() -> usize {
-    LIVE.load(Ordering::Relaxed)
+    match active() {
+        #[cfg(feature = "hip")]
+        Kind::Hip => malleus_hip::device_bytes_live(),
+        _ => LIVE.load(Ordering::Relaxed),
+    }
 }
 
 pub fn device_bytes_peak() -> usize {
-    PEAK.load(Ordering::Relaxed)
+    match active() {
+        #[cfg(feature = "hip")]
+        Kind::Hip => malleus_hip::device_bytes_peak(),
+        _ => PEAK.load(Ordering::Relaxed),
+    }
 }
 
 pub fn alloc_ledger() -> Vec<(String, u64, u64)> {
