@@ -425,7 +425,7 @@ impl DeviceBuffer {
             }
             #[cfg(feature = "hip")]
             (Buf::Hip(d), Buf::Hip(src_hip)) => d
-                .copy_from_shared(dst_off, src_hip, src_off, bytes, _st.hip())
+                .copy_from_shared(dst_off, src_hip, src_off, bytes, _st.hip()?)
                 .map_err(|e| DeviceError::new(e.to_string())),
             #[cfg(feature = "hip")]
             _ => Err(DeviceError::new("copy between buffers of two backends")),
@@ -446,7 +446,7 @@ impl DeviceBuffer {
             }
             #[cfg(feature = "hip")]
             Buf::Hip(b) => b
-                .memset_prefix(v, bytes, _st.hip())
+                .memset_prefix(v, bytes, _st.hip()?)
                 .map_err(|e| DeviceError::new(e.to_string())),
         }
     }
@@ -617,10 +617,10 @@ impl Stream {
     }
 
     #[cfg(feature = "hip")]
-    fn hip(&self) -> &malleus_hip::Stream {
+    fn hip(&self) -> Result<&malleus_hip::Stream> {
         match &self.inner {
-            St::Hip(s) => s,
-            St::Cpu => unreachable!("a CPU stream reached the HIP backend"),
+            St::Hip(s) => Ok(s),
+            St::Cpu => Err(DeviceError::new("a CPU stream reached the HIP backend")),
         }
     }
 }
@@ -723,40 +723,72 @@ impl Event {
     }
 }
 
-/// A module and a kernel of the CPU backend. The HIP side moves behind this same seam in the next commit; until
-/// then `malleus-model` keeps using `malleus-hip` directly, so the GPU build is untouched.
-#[derive(Debug)]
+/// A loaded module: the code object on HIP, the kernel table on the CPU. One process, one backend.
 pub struct Module {
     #[allow(dead_code)]
     name: String,
+    #[cfg(feature = "hip")]
+    hip: Option<std::sync::Arc<malleus_hip::Module>>,
 }
 
-#[derive(Debug)]
 pub struct Kernel {
     name: String,
+    #[cfg(feature = "hip")]
+    hip: Option<malleus_hip::Kernel>,
+}
+
+impl fmt::Debug for Kernel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Kernel({})", self.name)
+    }
+}
+
+/// The two `Arg` enums carry the same values; a kernel argument crosses the boundary here and nowhere else.
+#[cfg(feature = "hip")]
+fn to_hip(a: Arg) -> malleus_hip::Arg {
+    match a {
+        Arg::Ptr(p) => malleus_hip::Arg::Ptr(p),
+        Arg::I32(v) => malleus_hip::Arg::I32(v),
+        Arg::U32(v) => malleus_hip::Arg::U32(v),
+        Arg::F32(v) => malleus_hip::Arg::F32(v),
+        Arg::U64(v) => malleus_hip::Arg::U64(v),
+    }
 }
 
 impl Module {
-    pub fn load(_image: &[u8]) -> Result<Module> {
-        match active() {
-            Kind::Cpu => Ok(Module {
-                name: "cpu".to_string(),
-            }),
-            Kind::Hip => Err(DeviceError::new("the HIP module loader is still `malleus_hip::Module`")),
+    pub fn load(image: &[u8]) -> Result<Module> {
+        #[cfg(feature = "hip")]
+        if active() == Kind::Hip {
+            let m = malleus_hip::Module::load(image).map_err(|e| DeviceError::new(e.to_string()))?;
+            return Ok(Module {
+                name: "hip".to_string(),
+                hip: Some(m),
+            });
         }
+        let _ = image;
+        Ok(Module {
+            name: "cpu".to_string(),
+            #[cfg(feature = "hip")]
+            hip: None,
+        })
     }
 
     pub fn function(&self, name: &str) -> Result<Kernel> {
-        match active() {
-            Kind::Cpu => {
-                // Fail at lookup, not at launch: an unknown name is a build mistake, not a runtime condition.
-                cpu::lookup(name)?;
-                Ok(Kernel { name: name.to_string() })
-            }
-            Kind::Hip => Err(DeviceError::new(format!(
-                "{name}: the HIP registry is still in malleus-hip"
-            ))),
+        #[cfg(feature = "hip")]
+        if let Some(m) = &self.hip {
+            let k = m.function(name).map_err(|e| DeviceError::new(e.to_string()))?;
+            return Ok(Kernel {
+                name: name.to_string(),
+                hip: Some(k),
+            });
         }
+        // On the CPU the lookup fails early: an unknown name is a build mistake, not a runtime condition.
+        cpu::lookup(name)?;
+        Ok(Kernel {
+            name: name.to_string(),
+            #[cfg(feature = "hip")]
+            hip: None,
+        })
     }
 }
 
@@ -769,18 +801,20 @@ impl Kernel {
     /// checked against the signature before anything runs.
     pub fn launch(
         &self,
-        _grid: (u32, u32, u32),
-        _block: (u32, u32, u32),
-        _shared: u32,
-        _s: &Stream,
+        grid: (u32, u32, u32),
+        block: (u32, u32, u32),
+        shared: u32,
+        s: &Stream,
         args: &[Arg],
     ) -> Result<()> {
-        match active() {
-            Kind::Cpu => cpu::launch(&self.name, args),
-            Kind::Hip => Err(DeviceError::new(format!(
-                "{}: the HIP launch path is still in malleus-hip",
-                self.name
-            ))),
+        #[cfg(feature = "hip")]
+        if let Some(k) = &self.hip {
+            let hips: Vec<malleus_hip::Arg> = args.iter().copied().map(to_hip).collect();
+            return k
+                .launch(grid, block, shared, s.hip()?, &hips)
+                .map_err(|e| DeviceError::new(e.to_string()));
         }
+        let _ = (grid, block, shared, s);
+        cpu::launch(&self.name, args)
     }
 }
