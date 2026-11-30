@@ -1,0 +1,287 @@
+//! The CPU backend: aligned allocations, an in-order stream, and the kernel dispatcher.
+//!
+//! There is no device and no runtime: a buffer is host memory, a "launch" is a Rust function, and the only thing
+//! that has to be enforced is that a pointer argument really points into a live allocation (issue #189: the #177
+//! mismatch class must be an error here, not memory read at random).
+
+use std::alloc::{Layout, alloc, dealloc};
+use std::collections::HashMap;
+use std::ptr::NonNull;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+use crate::{Arg, DeviceError, Result};
+
+/// One host allocation. Views hold the same `Arc`, so the memory lives until the last window is dropped.
+pub struct Alloc {
+    ptr: NonNull<u8>,
+    layout: Layout,
+}
+
+// SAFETY: the allocation is plain host memory, owned by the Arc.
+unsafe impl Send for Alloc {}
+// SAFETY: the allocation is plain host memory, owned by the Arc.
+unsafe impl Sync for Alloc {}
+
+impl Alloc {
+    fn new(bytes: usize) -> Result<Arc<Self>> {
+        let size = bytes.max(4);
+        // 64 bytes: one cache line, so a row of the weight matrix starts aligned whatever the tensor offset is.
+        let layout =
+            Layout::from_size_align(size, 64).map_err(|e| DeviceError::new(format!("cpu alloc({size}): {e}")))?;
+        // SAFETY: the layout has a non-zero size.
+        let ptr =
+            NonNull::new(unsafe { alloc(layout) }).ok_or_else(|| DeviceError::new(format!("cpu alloc({size})")))?;
+        let a = Arc::new(Alloc { ptr, layout });
+        registry()
+            .lock()
+            .unwrap()
+            .insert(a.ptr.as_ptr() as u64, Arc::downgrade(&a));
+        Ok(a)
+    }
+
+    pub fn ptr(&self) -> *mut u8 {
+        self.ptr.as_ptr()
+    }
+
+    pub fn len(&self) -> usize {
+        self.layout.size()
+    }
+}
+
+impl Drop for Alloc {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this exact layout in `Alloc::new`.
+        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        registry().lock().unwrap().remove(&(self.ptr.as_ptr() as u64));
+    }
+}
+
+fn registry() -> &'static Mutex<HashMap<u64, Weak<Alloc>>> {
+    static REG: OnceLock<Mutex<HashMap<u64, Weak<Alloc>>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// A window `[off, off + len)` into an allocation.
+pub struct Buf {
+    alloc: Arc<Alloc>,
+    off: usize,
+    len: usize,
+}
+
+impl Buf {
+    pub fn alloc(bytes: usize) -> Result<Self> {
+        Ok(Buf {
+            alloc: Alloc::new(bytes)?,
+            off: 0,
+            len: bytes,
+        })
+    }
+
+    pub fn view(alloc: Arc<Alloc>, off: usize, len: usize) -> Result<Self> {
+        if off + len > alloc.len() {
+            return Err(DeviceError::new(format!(
+                "cpu view out of the allocation: {off}+{len} > {}",
+                alloc.len()
+            )));
+        }
+        Ok(Buf { alloc, off, len })
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn addr(&self) -> u64 {
+        // SAFETY: `off` is inside the allocation by construction.
+        unsafe { self.alloc.ptr().add(self.off) as u64 }
+    }
+
+    pub fn alloc_arc(&self) -> Arc<Alloc> {
+        Arc::clone(&self.alloc)
+    }
+
+    /// The bytes of the window, for a kernel that reads them.
+    ///
+    /// SAFETY: the caller must not hold the slice across a mutation of the same window.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: the window is inside a live allocation.
+        unsafe { std::slice::from_raw_parts(self.alloc.ptr().add(self.off), self.len) }
+    }
+
+    /// SAFETY: as `as_slice`.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn as_mut_slice(&self) -> &mut [u8] {
+        // SAFETY: the window is inside a live allocation.
+        unsafe { std::slice::from_raw_parts_mut(self.alloc.ptr().add(self.off), self.len) }
+    }
+}
+
+/// Resolves a `Ptr` argument to the window it names, failing when it is not a live allocation we know.
+pub fn window(addr: u64, bytes: usize, what: &str) -> Result<Buf> {
+    let reg = registry().lock().unwrap();
+    for (&base, weak) in reg.iter() {
+        let Some(a) = weak.upgrade() else { continue };
+        let end = base + a.len() as u64;
+        if addr >= base && addr + bytes as u64 <= end {
+            return Buf::view(a, (addr - base) as usize, bytes);
+        }
+    }
+    Err(DeviceError::new(format!(
+        "{what}: pointer 0x{addr:x} (+{bytes} B) is not inside a live CPU allocation ({} known)",
+        reg.len()
+    )))
+}
+
+pub fn touches(addr: u64, bytes: usize) -> bool {
+    window(addr, bytes, "probe").is_ok()
+}
+
+/// Arguments of one launch, checked as they are consumed: every mismatch names the kernel and the position.
+pub struct Args<'a> {
+    kernel: &'a str,
+    args: &'a [Arg],
+    at: usize,
+}
+
+impl<'a> Args<'a> {
+    pub fn new(kernel: &'a str, args: &'a [Arg]) -> Self {
+        Args { kernel, args, at: 0 }
+    }
+
+    fn next(&mut self, what: &str) -> Result<Arg> {
+        let a = *self.args.get(self.at).ok_or_else(|| {
+            DeviceError::new(format!(
+                "kernel `{}`: missing argument {} ({what}), got {} in total",
+                self.kernel,
+                self.at,
+                self.args.len()
+            ))
+        })?;
+        self.at += 1;
+        Ok(a)
+    }
+
+    pub fn done(&self) -> Result<()> {
+        if self.at == self.args.len() {
+            Ok(())
+        } else {
+            Err(DeviceError::new(format!(
+                "kernel `{}`: {} arguments were passed, the CPU implementation takes {}",
+                self.kernel,
+                self.args.len(),
+                self.at
+            )))
+        }
+    }
+
+    pub fn u64(&mut self, what: &str) -> Result<u64> {
+        match self.next(what)? {
+            Arg::U64(v) => Ok(v),
+            Arg::U32(v) => Ok(v as u64),
+            Arg::I32(v) => Ok(v as u32 as u64),
+            Arg::Ptr(v) => Ok(v),
+            other => Err(DeviceError::new(format!(
+                "kernel `{}`: argument {} ({what}) should be u64, got {other:?}",
+                self.kernel,
+                self.at - 1
+            ))),
+        }
+    }
+
+    pub fn u32(&mut self, what: &str) -> Result<u32> {
+        Ok(self.u64(what)? as u32)
+    }
+
+    pub fn i32(&mut self, what: &str) -> Result<i32> {
+        Ok(self.u64(what)? as i32)
+    }
+
+    pub fn f32(&mut self, what: &str) -> Result<f32> {
+        match self.next(what)? {
+            Arg::F32(v) => Ok(v),
+            other => Err(DeviceError::new(format!(
+                "kernel `{}`: argument {} ({what}) should be f32, got {other:?}",
+                self.kernel,
+                self.at - 1
+            ))),
+        }
+    }
+
+    /// A read-only window of `bytes` bytes.
+    pub fn input(&mut self, bytes: usize, what: &str) -> Result<Buf> {
+        let p = self.u64(what)?;
+        window(
+            p,
+            bytes,
+            &format!("kernel `{}`, argument {} ({what})", self.kernel, self.at - 1),
+        )
+    }
+
+    /// A writable window of `bytes` bytes (same resolution: the checks are about liveness, not direction).
+    pub fn output(&mut self, bytes: usize, what: &str) -> Result<Buf> {
+        let p = self.u64(what)?;
+        window(
+            p,
+            bytes,
+            &format!("kernel `{}`, argument {} ({what})", self.kernel, self.at - 1),
+        )
+    }
+}
+
+/// One CPU kernel: pops its typed arguments from `Args` (in the order of the HIP signature) and runs.
+pub type Impl = fn(&mut Args) -> Result<()>;
+
+/// `void bw_read(const uint4* p, uint64_t n, uint32_t* out)` — the bandwidth probe of `bench.hip`.
+fn bw_read(a: &mut Args) -> Result<()> {
+    let p = a.u64("p")?;
+    let n = a.u64("n")?;
+    let out = a.u64("out")?;
+    a.done()?;
+    let src = window(p, (n as usize) * 16, "kernel `bw_read`, argument 0 (p)")?;
+    let dst = window(out, 4, "kernel `bw_read`, argument 2 (out)")?;
+    // SAFETY: both windows are live and sized; the loop reads exactly the bytes the launch declared.
+    let (src, dst) = unsafe { (src.as_slice(), dst.as_mut_slice()) };
+    let mut acc: u32 = 0;
+    for i in 0..n as usize {
+        let v = &src[i * 16..i * 16 + 16];
+        acc ^= u32::from_le_bytes([v[0], v[1], v[2], v[3]])
+            ^ u32::from_le_bytes([v[4], v[5], v[6], v[7]])
+            ^ u32::from_le_bytes([v[8], v[9], v[10], v[11]])
+            ^ u32::from_le_bytes([v[12], v[13], v[14], v[15]]);
+    }
+    if acc == 0x9e37_79b9 {
+        dst[..4].copy_from_slice(&acc.to_le_bytes());
+    }
+    Ok(())
+}
+
+/// `void bw_copy(uint4* dst, const uint4* src, uint64_t n)`.
+fn bw_copy(a: &mut Args) -> Result<()> {
+    let dst = a.u64("dst")?;
+    let src = a.u64("src")?;
+    let n = a.u64("n")?;
+    a.done()?;
+    let bytes = (n as usize) * 16;
+    let from = window(src, bytes, "kernel `bw_copy`, argument 1 (src)")?;
+    let to = window(dst, bytes, "kernel `bw_copy`, argument 0 (dst)")?;
+    // SAFETY: both windows are live and the same size; a byte copy has no overlap requirement here.
+    unsafe { std::ptr::copy_nonoverlapping(from.as_slice().as_ptr(), to.as_mut_slice().as_mut_ptr(), bytes) };
+    Ok(())
+}
+
+/// The CPU kernel table: one entry per implemented kernel, resolved by the name the model launches.
+const TABLE: &[(&str, Impl)] = &[("bw_read", bw_read), ("bw_copy", bw_copy)];
+
+pub fn lookup(name: &str) -> Result<Impl> {
+    TABLE
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, f)| *f)
+        .ok_or_else(|| DeviceError::new(format!("kernel `{name}` has no CPU implementation yet")))
+}
+
+pub fn launch(name: &str, args: &[Arg]) -> Result<()> {
+    let f = lookup(name)?;
+    let mut a = Args::new(name, args);
+    f(&mut a)
+}

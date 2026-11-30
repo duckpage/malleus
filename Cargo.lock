@@ -806,6 +806,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "malleus-device"
+version = "0.1.1"
+dependencies = [
+ "malleus-hip",
+]
+
+[[package]]
 name = "malleus-gguf"
 version = "0.1.1"
 dependencies = [

@@ -1,0 +1,17 @@
+[package]
+name = "malleus-device"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# `hip` is the default: a build of this workspace on a GPU machine must not change. Turning it off leaves the CPU
+# backend alone, which is what lets the engine build and run where ROCm does not exist (issue #189).
+[features]
+default = ["hip"]
+hip = ["dep:malleus-hip"]
+cpu = []
+
+[dependencies]
+malleus-hip = { path = "../malleus-hip", optional = true }

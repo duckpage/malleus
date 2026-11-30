@@ -23,6 +23,7 @@ base64 = "0.22"
 sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 malleus-hip = { path = "src/crates/malleus-hip" }
+malleus-device = { path = "src/crates/malleus-device" }
 malleus-gguf = { path = "src/crates/malleus-gguf" }
 malleus-model = { path = "src/crates/malleus-model" }
 malleus-chat = { path = "src/crates/malleus-chat" }
