@@ -734,6 +734,11 @@ impl Event {
     }
 }
 
+/// The CPU backend's kernels and the argument count of their HIP declarations.
+pub fn cpu_kernel_arities() -> Vec<(&'static str, usize)> {
+    cpu::arities()
+}
+
 /// Whether the active backend can run this kernel at all: the registry asks before it inserts a name.
 pub fn has_kernel(name: &str) -> bool {
     match active() {

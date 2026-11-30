@@ -294,3 +294,59 @@ fn rmsnorm_gated_matches_the_definition() {
         }
     }
 }
+
+/// The #201 class, mechanically: three launches in `kernel-test` passed the argument lists their kernels had
+/// *before* a change, and `hipModuleLaunchKernel` walked them through the signature, so a stale list ran a wrong
+/// kernel instead of failing. Here every kernel the CPU implements is looked up in `src/kernels/*.hip` and the
+/// argument counts must agree.
+#[test]
+fn every_cpu_kernel_has_the_argument_count_of_its_hip_signature() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../kernels");
+    let mut all = String::new();
+    for entry in std::fs::read_dir(&dir).expect("kernels/").flatten() {
+        if entry.path().extension().and_then(|e| e.to_str()) == Some("hip") {
+            all.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+            all.push('\n');
+        }
+    }
+
+    for (name, ours) in malleus_device::cpu_kernel_arities() {
+        let needle = format!("void {name}(");
+        let Some(at) = all.find(&needle) else {
+            panic!("`{name}` is implemented on the CPU and is not declared in any .hip file");
+        };
+        // Balance the parameter list from the opening parenthesis (signatures wrap over lines).
+        let open = at + needle.len() - 1;
+        let mut depth = 0i32;
+        let mut end = None;
+        for (i, c) in all[open..].char_indices() {
+            match c {
+                '(' | '<' | '[' => depth += 1,
+                ')' | '>' | ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(open + i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let params = &all[open + 1..end.expect("closed parameter list")];
+        let (mut n, mut d, mut in_template) = (1usize, 0i32, false);
+        for c in params.chars() {
+            match c {
+                '<' => in_template = true,
+                '>' => in_template = false,
+                ',' if !in_template && d == 0 => n += 1,
+                '(' | '[' => d += 1,
+                ')' | ']' => d -= 1,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            ours, n,
+            "`{name}`: the CPU implementation expects {ours} arguments, the HIP signature declares {n}"
+        );
+    }
+}

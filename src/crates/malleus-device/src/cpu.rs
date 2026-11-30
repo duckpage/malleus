@@ -367,19 +367,26 @@ fn f16_bits(b: u16) -> f32 {
     f32::from_bits(f)
 }
 
-/// The CPU kernel table: one entry per implemented kernel, resolved by the name the model launches.
-const TABLE: &[(&str, Impl)] = &[
-    ("bw_read", bw_read),
-    ("bw_copy", bw_copy),
-    ("gemv_mls4", gemv_mls4),
-    ("rmsnorm_gated", rmsnorm_gated),
+/// The CPU kernel table: name, the argument count of the HIP signature, the implementation. The count is not
+/// documentation: a test parses `src/kernels/*.hip` and fails when it disagrees, which is the #201 class (three
+/// launches with argument lists from before a kernel changed) made impossible to repeat here.
+const TABLE: &[(&str, usize, Impl)] = &[
+    ("bw_read", 3, bw_read),
+    ("bw_copy", 3, bw_copy),
+    ("gemv_mls4", 8, gemv_mls4),
+    ("rmsnorm_gated", 6, rmsnorm_gated),
 ];
+
+/// The kernels this backend implements, with the argument count they are declared with on the GPU.
+pub fn arities() -> Vec<(&'static str, usize)> {
+    TABLE.iter().map(|(n, arity, _)| (*n, *arity)).collect()
+}
 
 pub fn lookup(name: &str) -> Result<Impl> {
     TABLE
         .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, f)| *f)
+        .find(|(n, _, _)| *n == name)
+        .map(|(_, _, f)| *f)
         .ok_or_else(|| DeviceError::new(format!("kernel `{name}` has no CPU implementation yet")))
 }
 
