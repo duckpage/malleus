@@ -153,3 +153,94 @@ fn views_release_the_ledger_once_with_the_allocation() {
     drop(again);
     assert_eq!(malleus_device::device_bytes_live(), base);
 }
+
+/// The decode GEMV of the MLS4 format: 4-bit codes LSB-first, level = code - 8, one fp16 scale per 128 weights,
+/// activations already rotated. The reference below is the definition, computed in f64.
+#[test]
+fn gemv_mls4_matches_the_definition() {
+    cpu();
+    let (n, k) = (6usize, 256usize);
+    let groups = k / 128;
+
+    let mut codes = vec![0u8; n * (k / 2)];
+    for (i, b) in codes.iter_mut().enumerate() {
+        *b = (((i * 37 + 11) % 16) as u8) | ((((i * 53 + 7) % 16) as u8) << 4);
+    }
+    // Scales that fp16 holds exactly: 1.0 (0x3c00) and 0.5 (0x3800).
+    let mut sc = vec![0u8; n * groups * 2];
+    for row in 0..n {
+        for g in 0..groups {
+            let bits: u16 = if (row + g) % 2 == 0 { 0x3c00 } else { 0x3800 };
+            sc[(row * groups + g) * 2..(row * groups + g) * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let xr: Vec<f32> = (0..k).map(|i| ((i * 29 % 17) as f32 - 8.0) / 8.0).collect();
+
+    let bq = DeviceBuffer::from_slice(&codes).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&xr).expect("xr");
+    let bout = DeviceBuffer::zeroed(n * 4).expect("out");
+
+    let m = Module::load(&[]).expect("module");
+    let kk = m.function("gemv_mls4").expect("gemv_mls4");
+    // void gemv_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N, int K, int accumulate)
+    kk.launch(
+        (1, 1, 1),
+        (1, 1, 1),
+        0,
+        &Stream::null(),
+        &[
+            (&bout).into(),
+            (&bx).into(),
+            (&bq).into(),
+            (&bsc).into(),
+            Arg::I32(1),
+            Arg::I32(n as i32),
+            Arg::I32(k as i32),
+            Arg::I32(0),
+        ],
+    )
+    .expect("launch");
+    let got: Vec<f32> = bout.download(n).expect("download");
+
+    for row in 0..n {
+        let mut want = 0f64;
+        for i in 0..k {
+            let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
+            let scale = if (row + i / 128) % 2 == 0 { 1.0f64 } else { 0.5f64 };
+            want += f64::from(code as i32 - 8) * scale * f64::from(xr[i]);
+        }
+        let err = (f64::from(got[row]) - want).abs();
+        assert!(err < 1e-3, "row {row}: got {} want {want} (err {err})", got[row]);
+    }
+}
+
+#[test]
+fn gemv_mls4_refuses_a_multi_token_launch() {
+    cpu();
+    let m = Module::load(&[]).expect("module");
+    let kk = m.function("gemv_mls4").expect("gemv_mls4");
+    let x = DeviceBuffer::zeroed(512).expect("x");
+    let q = DeviceBuffer::zeroed(128).expect("q");
+    let sc = DeviceBuffer::zeroed(8).expect("sc");
+    let out = DeviceBuffer::zeroed(8).expect("out");
+    let err = kk
+        .launch(
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&out).into(),
+                (&x).into(),
+                (&q).into(),
+                (&sc).into(),
+                Arg::I32(8),
+                Arg::I32(2),
+                Arg::I32(128),
+                Arg::I32(0),
+            ],
+        )
+        .expect_err("the CPU carries the one-token path only");
+    assert!(err.to_string().contains("gemv_mls4"), "{err}");
+}

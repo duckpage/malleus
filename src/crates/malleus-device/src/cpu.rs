@@ -283,8 +283,80 @@ fn bw_copy(a: &mut Args) -> Result<()> {
     Ok(())
 }
 
+/// `void gemv_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N, int K, int accumulate)`
+///
+/// One token: `out[n] = sum_k (code(n,k) - 8) * sc[n][k/128] * xr[k]` over `K`, with 4-bit codes LSB-first (two per
+/// byte, `code k` at bit `4k`), one fp16 scale per 128 weights, and `xr` already Hadamard-rotated by the caller.
+/// `accumulate` adds to `out` instead of overwriting it.
+fn gemv_mls4(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let xr = a.u64("xr")?;
+    let q = a.u64("q")?;
+    let sc = a.u64("sc")?;
+    let t = a.i32("T")?;
+    let n = a.i32("N")?;
+    let k = a.i32("K")?;
+    let accumulate = a.i32("accumulate")?;
+    a.done()?;
+    let (n, k) = (n.max(0) as usize, k.max(0) as usize);
+    let groups = k / 128;
+    let x = window(xr, k * 4, "kernel `gemv_mls4`, argument 1 (xr)")?;
+    let w = window(q, n * (k / 2), "kernel `gemv_mls4`, argument 2 (q)")?;
+    let s = window(sc, n * groups * 2, "kernel `gemv_mls4`, argument 3 (sc)")?;
+    let y = window(out, n * 4, "kernel `gemv_mls4`, argument 0 (out)")?;
+    // SAFETY: every window above is live and sized for the loop below; `t` is 1 on the decode path, and a
+    // multi-token launch is the GEMM the CPU does not have yet.
+    let (x, w, s) = unsafe { (x.as_slice(), w.as_slice(), s.as_slice()) };
+    let xf = |i: usize| f32::from_le_bytes([x[i * 4], x[i * 4 + 1], x[i * 4 + 2], x[i * 4 + 3]]);
+    if t != 1 {
+        return Err(DeviceError::new(format!(
+            "kernel `gemv_mls4`: T={t}, the CPU implementation carries the one-token decode path only"
+        )));
+    }
+    // SAFETY: the output window is live and sized `n` floats.
+    let y = unsafe { y.as_mut_slice() };
+    for row in 0..n {
+        let mut acc = 0f64;
+        let rowq = &w[row * (k / 2)..row * (k / 2) + k / 2];
+        let rowsc = &s[row * groups * 2..row * groups * 2 + groups * 2];
+        for kk in 0..k {
+            let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
+            let scale = f16_bits(u16::from_le_bytes([rowsc[(kk / 128) * 2], rowsc[(kk / 128) * 2 + 1]]));
+            acc += f64::from(code as i32 - 8) * f64::from(scale) * f64::from(xf(kk));
+        }
+        let at = row * 4;
+        let prev = if accumulate != 0 {
+            f32::from_le_bytes([y[at], y[at + 1], y[at + 2], y[at + 3]])
+        } else {
+            0.0
+        };
+        y[at..at + 4].copy_from_slice(&(prev + acc as f32).to_le_bytes());
+    }
+    Ok(())
+}
+
+/// fp16 -> fp32 without a crate: the scales are the only half values in the format.
+fn f16_bits(b: u16) -> f32 {
+    let sign = u32::from(b & 0x8000) << 16;
+    let exp = i32::from((b >> 10) & 0x1f);
+    let man = u32::from(b & 0x03ff);
+    let f = if exp == 0 {
+        if man == 0 {
+            sign
+        } else {
+            let e = 127 - 15 + 1;
+            sign | (((man as f32 / 1024.0) * 2f32.powi(-(e - 127))) as u32 & 0x7f80_0000) | ((man << 13) & 0x007f_ffff)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (man << 13)
+    } else {
+        sign | (((exp - 15 + 127) as u32) << 23) | (man << 13)
+    };
+    f32::from_bits(f)
+}
+
 /// The CPU kernel table: one entry per implemented kernel, resolved by the name the model launches.
-const TABLE: &[(&str, Impl)] = &[("bw_read", bw_read), ("bw_copy", bw_copy)];
+const TABLE: &[(&str, Impl)] = &[("bw_read", bw_read), ("bw_copy", bw_copy), ("gemv_mls4", gemv_mls4)];
 
 pub fn lookup(name: &str) -> Result<Impl> {
     TABLE
