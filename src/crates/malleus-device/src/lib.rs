@@ -540,8 +540,12 @@ impl PinnedBuffer {
         }
     }
 
-    pub fn copy_to(&self, len: usize, dst: &DeviceBuffer, dst_off: usize) -> Result<()> {
-        match (&self.inner, &dst.inner) {
+    /// Copies `len` bytes of this host buffer into `dst` at `dst_off`. The destination is a device buffer, which
+    /// is why it is a mutable reference: a host-to-device copy writes it (the #177 class of mismatch — a call that
+    /// does not line up with the backend's signature — has to be a compile error here, not a copy in the wrong
+    /// direction).
+    pub fn copy_to(&self, len: usize, dst: &mut DeviceBuffer, dst_off: usize) -> Result<()> {
+        match (&self.inner, &mut dst.inner) {
             (Pinned::Cpu(v), Buf::Cpu(b)) => {
                 assert!(dst_off + len <= b.len() && len <= v.len(), "pinned copy out of bounds");
                 // SAFETY: both windows are live and the bounds are checked above.
