@@ -837,6 +837,6 @@ impl Kernel {
                 .map_err(|e| DeviceError::new(e.to_string()));
         }
         let _ = (grid, block, shared, s);
-        cpu::launch(&self.name, args)
+        cpu::launch(&self.name, grid, args)
     }
 }
