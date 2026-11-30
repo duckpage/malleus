@@ -7,9 +7,18 @@ fn cpu() {
     init(Kind::Cpu).expect("init");
 }
 
+/// The ledger is process-wide, so the tests that read it must not run next to another test allocating.
+/// `--test-threads=1` is not enough of a contract: this makes the order-independence hold in both modes.
+static LEDGER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn only() -> std::sync::MutexGuard<'static, ()> {
+    LEDGER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[test]
 fn buffer_round_trip_and_views_share_the_allocation() {
     cpu();
+    let _g = only();
     let mut b = DeviceBuffer::alloc(64).expect("alloc");
     b.upload(&[7u32; 16]).expect("upload");
     assert_eq!(b.download::<u32>(16).expect("download"), vec![7u32; 16]);
@@ -25,6 +34,7 @@ fn buffer_round_trip_and_views_share_the_allocation() {
 #[test]
 fn memset_and_copy_between_buffers() {
     cpu();
+    let _g = only();
     let mut dst = DeviceBuffer::zeroed(64).expect("zeroed");
     let mut src = DeviceBuffer::alloc(64).expect("alloc");
     src.upload(&[9u32; 16]).expect("upload");
@@ -37,6 +47,7 @@ fn memset_and_copy_between_buffers() {
 #[test]
 fn a_kernel_runs_through_the_name() {
     cpu();
+    let _g = only();
     let m = Module::load(&[]).expect("module");
     let k = m.function("bw_copy").expect("bw_copy exists on the CPU");
     let src = DeviceBuffer::from_slice(&[5u32; 16]).expect("src");
@@ -56,6 +67,7 @@ fn a_kernel_runs_through_the_name() {
 #[test]
 fn a_wrong_argument_count_names_the_kernel() {
     cpu();
+    let _g = only();
     let m = Module::load(&[]).expect("module");
     let k = m.function("bw_copy").expect("bw_copy");
     let src = DeviceBuffer::from_slice(&[5u32; 16]).expect("src");
@@ -77,6 +89,7 @@ fn a_wrong_argument_count_names_the_kernel() {
 #[test]
 fn a_wrong_argument_type_is_an_error_not_memory() {
     cpu();
+    let _g = only();
     let m = Module::load(&[]).expect("module");
     let k = m.function("bw_copy").expect("bw_copy");
     let src = DeviceBuffer::from_slice(&[5u32; 16]).expect("src");
@@ -97,6 +110,7 @@ fn a_wrong_argument_type_is_an_error_not_memory() {
 #[test]
 fn a_pointer_outside_any_allocation_is_rejected() {
     cpu();
+    let _g = only();
     let m = Module::load(&[]).expect("module");
     let k = m.function("bw_copy").expect("bw_copy");
     let dst = DeviceBuffer::zeroed(64).expect("dst");
@@ -115,6 +129,7 @@ fn a_pointer_outside_any_allocation_is_rejected() {
 #[test]
 fn an_unknown_kernel_fails_at_lookup() {
     cpu();
+    let _g = only();
     let m = Module::load(&[]).expect("module");
     let err = m.function("gemm_wmma").expect_err("wmma has no CPU implementation");
     assert!(err.to_string().contains("no CPU implementation"), "{err}");
@@ -123,6 +138,7 @@ fn an_unknown_kernel_fails_at_lookup() {
 #[test]
 fn views_release_the_ledger_once_with_the_allocation() {
     cpu();
+    let _g = only();
     let base = malleus_device::device_bytes_live();
     let b = DeviceBuffer::alloc(4096).expect("alloc");
     let after_alloc = malleus_device::device_bytes_live();
@@ -159,6 +175,7 @@ fn views_release_the_ledger_once_with_the_allocation() {
 #[test]
 fn gemv_mls4_matches_the_definition() {
     cpu();
+    let _g = only();
     let (n, k) = (6usize, 256usize);
     let groups = k / 128;
 
@@ -218,6 +235,7 @@ fn gemv_mls4_matches_the_definition() {
 #[test]
 fn gemv_mls4_refuses_a_multi_token_launch() {
     cpu();
+    let _g = only();
     let m = Module::load(&[]).expect("module");
     let kk = m.function("gemv_mls4").expect("gemv_mls4");
     let x = DeviceBuffer::zeroed(512).expect("x");
@@ -249,6 +267,7 @@ fn gemv_mls4_refuses_a_multi_token_launch() {
 #[test]
 fn rmsnorm_gated_matches_the_definition() {
     cpu();
+    let _g = only();
     const D: usize = 128;
     let rows = 3usize;
     let x: Vec<f32> = (0..rows * D).map(|i| ((i * 37 % 23) as f32 - 11.0) / 7.0).collect();
@@ -349,4 +368,57 @@ fn every_cpu_kernel_has_the_argument_count_of_its_hip_signature() {
             "`{name}`: the CPU implementation expects {ours} arguments, the HIP signature declares {n}"
         );
     }
+}
+
+/// Not a gate: the decode GEMV at a size worth timing, to have a number instead of an opinion. Run with
+/// `cargo test -p malleus-device --no-default-features --features cpu --release -- --ignored --nocapture gemv_throughput`.
+#[test]
+#[ignore]
+fn gemv_throughput() {
+    cpu();
+    let _g = only();
+    let (n, k) = (4096usize, 8192usize);
+    let groups = k / 128;
+    let mut q = vec![0u8; n * (k / 2)];
+    for (i, b) in q.iter_mut().enumerate() {
+        *b = ((i * 37) % 16) as u8 | ((((i * 53) % 16) as u8) << 4);
+    }
+    let mut sc = vec![0u8; n * groups * 2];
+    for row in 0..n {
+        for g in 0..groups {
+            let bits: u16 = 0x3800; // 0.5, exact in fp16
+            sc[(row * groups + g) * 2..(row * groups + g) * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let xr: Vec<f32> = (0..k).map(|i| ((i * 29 % 17) as f32 - 8.0) / 8.0).collect();
+    let bq = DeviceBuffer::from_slice(&q).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&xr).expect("xr");
+    let bout = DeviceBuffer::zeroed(n * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    let kk = m.function("gemv_mls4").expect("gemv_mls4");
+    let args = [
+        (&bout).into(),
+        (&bx).into(),
+        (&bq).into(),
+        (&bsc).into(),
+        Arg::I32(1),
+        Arg::I32(n as i32),
+        Arg::I32(k as i32),
+        Arg::I32(0),
+    ];
+    let bytes = (n * (k / 2)) as f64 / 1e9;
+    let mut best = f64::MAX;
+    for _ in 0..7 {
+        let t = std::time::Instant::now();
+        kk.launch((1, 1, 1), (1, 1, 1), 0, &Stream::null(), &args)
+            .expect("launch");
+        let dt = t.elapsed().as_secs_f64();
+        best = best.min(dt);
+    }
+    println!(
+        "gemv_mls4 CPU: N={n} K={k}, {:.0} MB of 4-bit weights, {:.2} GB/s (best of 7), a pass is a token",
+        bytes * 1e3,
+        bytes / best
+    );
 }
