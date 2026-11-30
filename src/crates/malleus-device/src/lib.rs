@@ -723,6 +723,17 @@ impl Event {
     }
 }
 
+/// Whether the active backend can run this kernel at all: the registry asks before it inserts a name.
+pub fn has_kernel(name: &str) -> bool {
+    match active() {
+        Kind::Cpu => cpu::lookup(name).is_ok(),
+        #[cfg(feature = "hip")]
+        Kind::Hip => true,
+        #[cfg(not(feature = "hip"))]
+        Kind::Hip => false,
+    }
+}
+
 /// A loaded module: the code object on HIP, the kernel table on the CPU. One process, one backend.
 pub struct Module {
     #[allow(dead_code)]

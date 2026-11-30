@@ -1,8 +1,8 @@
 //! The shared graph: one `Model` that loads a checkpoint of any family and runs it.
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 use malleus_gguf::TensorSource;
-use malleus_hip::{Arg, DeviceBuffer, Stream};
 
 use crate::config::*;
 use crate::kernels::Kernels;

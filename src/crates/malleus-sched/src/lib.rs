@@ -20,7 +20,7 @@ pub mod catalog;
 pub use catalog::{Catalog, ModelSpec};
 
 use anyhow::{Context, Result};
-use malleus_hip::DeviceBuffer;
+use malleus_device::DeviceBuffer;
 use malleus_model::image_pre::{PreConfig, decode, inkling2_fit, preprocess_inkling2, preprocess_rgb};
 use malleus_model::mrope;
 use malleus_model::{GEMV_MAX_T, Model, Session, Snapshot};
@@ -1642,7 +1642,7 @@ fn build_worker(spec: &Arc<ModelSpec>, load: &mut impl FnMut(&ModelSpec) -> Resu
     if slots > 1 {
         eprintln!("slots: {slots} sessions of {per_slot} tokens ({ctx} in all)");
     }
-    malleus_hip::print_alloc_ledger("sessions built, nothing warmed up");
+    malleus_device::print_alloc_ledger("sessions built, nothing warmed up");
     let chunk = prefill_chunk(&model).min(per_slot.saturating_sub(1)).max(1);
     if std::env::var("MALLEUS_WARMUP").map_or(true, |v| v != "0") {
         let n = chunk;
@@ -1655,9 +1655,9 @@ fn build_worker(spec: &Arc<ModelSpec>, load: &mut impl FnMut(&ModelSpec) -> Resu
         // full chunk are all allocated now.
         eprintln!(
             "memory: {:.1} GiB live on the device after the warm-up",
-            malleus_hip::device_bytes_live() as f64 / (1u64 << 30) as f64
+            malleus_device::device_bytes_live() as f64 / (1u64 << 30) as f64
         );
-        malleus_hip::print_alloc_ledger("after the warm-up");
+        malleus_device::print_alloc_ledger("after the warm-up");
     }
     // Prompt tokens per step: with one slot the whole chunk, exactly as before, because nobody waits for it; with
     // several, a slice of it, because one piece is what the sessions decoding next to it wait for.
@@ -1734,7 +1734,7 @@ fn ensure_loaded(
             model: model.id.to_string(),
         });
     }
-    let _ = malleus_hip::synchronize();
+    let _ = malleus_device::synchronize();
     eprintln!("loading model {} from {}", model.id, model.path.display());
     let t0 = Instant::now();
     match build_worker(model, load) {
@@ -1804,7 +1804,7 @@ impl Engine {
                             Command::Unload(id) => {
                                 if worker.as_ref().is_some_and(|w| w.spec.id == id) {
                                     worker = None;
-                                    let _ = malleus_hip::synchronize();
+                                    let _ = malleus_device::synchronize();
                                     status.set_unloaded(&id);
                                     eprintln!("unloaded model {id}");
                                 }

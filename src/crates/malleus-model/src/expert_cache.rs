@@ -20,8 +20,8 @@
 //! The weights are the same bytes either way, so the output is bit-identical to the resident path.
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::DeviceBuffer;
 use malleus_gguf::{TensorFile, TensorSource};
-use malleus_hip::DeviceBuffer;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
@@ -337,7 +337,7 @@ impl Layer {
     /// prefill has just read the whole layer from disk, so warming the cache costs a device-to-device copy instead
     /// of a second read. Without it the decode starts with empty pools and pays the working set from the disk again
     /// (measured on Ling: 0,59 tok/s against 16,37 resident).
-    pub fn warm_from_stage(&self, ids: &[i32], stage: &Stage, st: &malleus_hip::Stream) -> Result<()> {
+    pub fn warm_from_stage(&self, ids: &[i32], stage: &Stage, st: &malleus_device::Stream) -> Result<()> {
         ensure!(stage.fits(&self.geom), "staging too small to warm the pool");
         let mut freq: HashMap<usize, u32> = HashMap::new();
         for &id in ids {

@@ -2,8 +2,8 @@
 //! `Linear` (decode weights and, when the file carries it, the MLS8 prefill copy).
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{DeviceBuffer, PinnedBuffer};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{DeviceBuffer, PinnedBuffer};
 
 use crate::weights::{Linear, Weights};
 

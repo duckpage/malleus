@@ -23,13 +23,13 @@ base64 = "0.22"
 sha2 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 malleus-hip = { path = "src/crates/malleus-hip" }
-malleus-device = { path = "src/crates/malleus-device" }
-malleus-gguf = { path = "src/crates/malleus-gguf" }
-malleus-model = { path = "src/crates/malleus-model" }
-malleus-chat = { path = "src/crates/malleus-chat" }
-malleus-convert = { path = "src/crates/malleus-convert" }
-malleus-sched = { path = "src/crates/malleus-sched" }
-malleus-api = { path = "src/crates/malleus-api" }
+malleus-device = { path = "src/crates/malleus-device", default-features = false }
+malleus-gguf = { path = "src/crates/malleus-gguf", default-features = false }
+malleus-model = { path = "src/crates/malleus-model", default-features = false }
+malleus-chat = { path = "src/crates/malleus-chat", default-features = false }
+malleus-convert = { path = "src/crates/malleus-convert", default-features = false }
+malleus-sched = { path = "src/crates/malleus-sched", default-features = false }
+malleus-api = { path = "src/crates/malleus-api", default-features = false }
 
 [profile.release]
 debug = 1
