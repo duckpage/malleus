@@ -244,3 +244,53 @@ fn gemv_mls4_refuses_a_multi_token_launch() {
         .expect_err("the CPU carries the one-token path only");
     assert!(err.to_string().contains("gemv_mls4"), "{err}");
 }
+
+/// Gated RMSNorm: one row of 128 per block, bf16 weights, `sig` choosing sigmoid over silu. Reference below.
+#[test]
+fn rmsnorm_gated_matches_the_definition() {
+    cpu();
+    const D: usize = 128;
+    let rows = 3usize;
+    let x: Vec<f32> = (0..rows * D).map(|i| ((i * 37 % 23) as f32 - 11.0) / 7.0).collect();
+    let z: Vec<f32> = (0..rows * D).map(|i| ((i * 53 % 19) as f32 - 9.0) / 5.0).collect();
+    // bf16 1.0 = 0x3f80, 0.5 = 0x3f00: exactly representable in bf16.
+    let w: Vec<u16> = (0..D).map(|i| if i % 2 == 0 { 0x3f80 } else { 0x3f00 }).collect();
+    let eps = 1e-6f32;
+
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bz = DeviceBuffer::from_slice(&z).expect("z");
+    let bw = DeviceBuffer::from_slice(&w).expect("w");
+    let bout = DeviceBuffer::zeroed(rows * D * 4).expect("out");
+
+    let m = Module::load(&[]).expect("module");
+    let k = m.function("rmsnorm_gated").expect("rmsnorm_gated");
+    k.launch(
+        (rows as u32, 1, 1),
+        (128, 1, 1),
+        0,
+        &Stream::null(),
+        &[
+            (&bout).into(),
+            (&bx).into(),
+            (&bz).into(),
+            (&bw).into(),
+            Arg::F32(eps),
+            Arg::I32(0),
+        ],
+    )
+    .expect("launch");
+    let got: Vec<f32> = bout.download(rows * D).expect("download");
+
+    for r in 0..rows {
+        let ss: f64 = (0..D).map(|d| f64::from(x[r * D + d]).powi(2)).sum();
+        let inv = 1.0 / (ss / D as f64 + f64::from(eps)).sqrt();
+        for d in 0..D {
+            let wd = if d % 2 == 0 { 1.0f64 } else { 0.5 };
+            let zz = f64::from(z[r * D + d]);
+            let silu = zz / (1.0 + (-zz).exp());
+            let want = f64::from(x[r * D + d]) * inv * wd * silu;
+            let err = (f64::from(got[r * D + d]) - want).abs();
+            assert!(err < 1e-5, "row {r} d {d}: got {} want {want}", got[r * D + d]);
+        }
+    }
+}

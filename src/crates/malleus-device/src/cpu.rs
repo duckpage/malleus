@@ -154,12 +154,24 @@ pub fn touches(addr: u64, bytes: usize) -> bool {
 pub struct Args<'a> {
     kernel: &'a str,
     args: &'a [Arg],
+    grid: (u32, u32, u32),
     at: usize,
 }
 
 impl<'a> Args<'a> {
-    pub fn new(kernel: &'a str, args: &'a [Arg]) -> Self {
-        Args { kernel, args, at: 0 }
+    pub fn new(kernel: &'a str, grid: (u32, u32, u32), args: &'a [Arg]) -> Self {
+        Args {
+            kernel,
+            args,
+            grid,
+            at: 0,
+        }
+    }
+
+    /// `blockIdx.x` on the GPU: a kernel whose row count is the grid takes it from here, so the argument list stays
+    /// the one the HIP signature declares.
+    pub fn rows(&self) -> usize {
+        self.grid.0 as usize
     }
 
     fn next(&mut self, what: &str) -> Result<Arg> {
@@ -356,7 +368,12 @@ fn f16_bits(b: u16) -> f32 {
 }
 
 /// The CPU kernel table: one entry per implemented kernel, resolved by the name the model launches.
-const TABLE: &[(&str, Impl)] = &[("bw_read", bw_read), ("bw_copy", bw_copy), ("gemv_mls4", gemv_mls4)];
+const TABLE: &[(&str, Impl)] = &[
+    ("bw_read", bw_read),
+    ("bw_copy", bw_copy),
+    ("gemv_mls4", gemv_mls4),
+    ("rmsnorm_gated", rmsnorm_gated),
+];
 
 pub fn lookup(name: &str) -> Result<Impl> {
     TABLE
@@ -366,8 +383,55 @@ pub fn lookup(name: &str) -> Result<Impl> {
         .ok_or_else(|| DeviceError::new(format!("kernel `{name}` has no CPU implementation yet")))
 }
 
-pub fn launch(name: &str, args: &[Arg]) -> Result<()> {
+pub fn launch(name: &str, grid: (u32, u32, u32), args: &[Arg]) -> Result<()> {
     let f = lookup(name)?;
-    let mut a = Args::new(name, args);
+    let mut a = Args::new(name, grid, args);
     f(&mut a)
+}
+
+/// `void rmsnorm_gated(float* out, const float* x, const float* z, const bf16_t* w, float eps, int sig)`
+///
+/// One row of 128 per block: `out = x * rsqrt(mean(x^2) + eps) * w * (sig ? sigmoid(z) : silu(z))`, with the weights
+/// in bf16. The row count is the grid, not an argument.
+fn rmsnorm_gated(a: &mut Args) -> Result<()> {
+    let rows = a.rows();
+    let out = a.u64("out")?;
+    let x = a.u64("x")?;
+    let z = a.u64("z")?;
+    let w = a.u64("w")?;
+    let eps = a.f32("eps")?;
+    let sig = a.i32("sig")?;
+    a.done()?;
+    const D: usize = 128;
+    let wv = window(w, D * 2, "kernel `rmsnorm_gated`, argument 3 (w)")?;
+    let xv = window(x, rows * D * 4, "kernel `rmsnorm_gated`, argument 1 (x)")?;
+    let zv = window(z, rows * D * 4, "kernel `rmsnorm_gated`, argument 2 (z)")?;
+    let ov = window(out, rows * D * 4, "kernel `rmsnorm_gated`, argument 0 (out)")?;
+    // SAFETY: every window above is live and sized for the loops below.
+    let (wv, xv, zv) = unsafe { (wv.as_slice(), xv.as_slice(), zv.as_slice()) };
+    let f = |b: &[u8], i: usize| f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]]);
+    // bf16 -> f32 is the top half of an f32: the gated norm's weights are bf16, not fp16.
+    let bf = |i: usize| f32::from_bits((u16::from_le_bytes([wv[i * 2], wv[i * 2 + 1]]) as u32) << 16);
+    // SAFETY: the output window is live and sized `rows * 128` floats.
+    let ov = unsafe { ov.as_mut_slice() };
+    for r in 0..rows {
+        let mut ss = 0f64;
+        for d in 0..D {
+            let v = f(xv, r * D + d);
+            ss += f64::from(v) * f64::from(v);
+        }
+        let inv = (1.0 / (ss / D as f64 + f64::from(eps)).sqrt()) as f32;
+        for d in 0..D {
+            let v = f(xv, r * D + d);
+            let zz = f(zv, r * D + d);
+            let gate = if sig != 0 {
+                1.0 / (1.0 + (-zz).exp())
+            } else {
+                zz / (1.0 + (-zz).exp())
+            };
+            let y = v * inv * bf(d) * gate;
+            ov[(r * D + d) * 4..(r * D + d) * 4 + 4].copy_from_slice(&y.to_le_bytes());
+        }
+    }
+    Ok(())
 }
