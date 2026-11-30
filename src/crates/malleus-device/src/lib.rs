@@ -300,7 +300,6 @@ unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
     pub fn alloc(bytes: usize) -> Result<Self> {
-        note_alloc(bytes);
         match active() {
             Kind::Cpu => Ok(DeviceBuffer {
                 inner: Buf::Cpu(cpu::Buf::alloc(bytes)?),
@@ -342,14 +341,6 @@ impl DeviceBuffer {
             Buf::Cpu(b) => b.addr(),
             #[cfg(feature = "hip")]
             Buf::Hip(b) => b.addr(),
-        }
-    }
-
-    fn cpu(&self) -> Result<&cpu::Buf> {
-        match &self.inner {
-            Buf::Cpu(b) => Ok(b),
-            #[cfg(feature = "hip")]
-            Buf::Hip(_) => Err(DeviceError::new("a HIP buffer reached the CPU backend")),
         }
     }
 
@@ -414,7 +405,7 @@ impl DeviceBuffer {
         src: &DeviceBuffer,
         src_off: usize,
         bytes: usize,
-        st: &Stream,
+        _st: &Stream,
     ) -> Result<()> {
         assert!(
             dst_off + bytes <= self.bytes && src_off + bytes <= src.bytes,
@@ -434,8 +425,9 @@ impl DeviceBuffer {
             }
             #[cfg(feature = "hip")]
             (Buf::Hip(d), Buf::Hip(src_hip)) => d
-                .copy_from_shared(dst_off, src_hip, src_off, bytes, st.hip())
+                .copy_from_shared(dst_off, src_hip, src_off, bytes, _st.hip())
                 .map_err(|e| DeviceError::new(e.to_string())),
+            #[cfg(feature = "hip")]
             _ => Err(DeviceError::new("copy between buffers of two backends")),
         }
     }
@@ -444,7 +436,7 @@ impl DeviceBuffer {
         self.memset_prefix(v, self.bytes, s)
     }
 
-    pub fn memset_prefix(&self, v: u8, bytes: usize, st: &Stream) -> Result<()> {
+    pub fn memset_prefix(&self, v: u8, bytes: usize, _st: &Stream) -> Result<()> {
         assert!(bytes <= self.bytes, "memset out of bounds");
         match &self.inner {
             Buf::Cpu(b) => {
@@ -454,7 +446,7 @@ impl DeviceBuffer {
             }
             #[cfg(feature = "hip")]
             Buf::Hip(b) => b
-                .memset_prefix(v, bytes, st.hip())
+                .memset_prefix(v, bytes, _st.hip())
                 .map_err(|e| DeviceError::new(e.to_string())),
         }
     }
@@ -464,7 +456,6 @@ impl DeviceBuffer {
         let this = std::mem::ManuallyDrop::new(self);
         // SAFETY: `this` is forgotten below, so the moved field is neither dropped twice nor read again.
         let inner = unsafe { std::ptr::read(&this.inner) };
-        note_free(this.bytes);
         match inner {
             Buf::Cpu(b) => {
                 let alloc = b.alloc_arc();
@@ -495,15 +486,10 @@ impl DeviceBuffer {
     }
 }
 
-impl Drop for DeviceBuffer {
-    fn drop(&mut self) {
-        note_free(self.bytes);
-    }
-}
+// The ledger is kept per allocation (`cpu::Alloc`), so a buffer and its views are one entry, not many.
 
 /// Host memory mapped for a copy, when the backend has it.
 pub struct PinnedBuffer {
-    bytes: usize,
     inner: Pinned,
 }
 
@@ -517,12 +503,10 @@ impl PinnedBuffer {
     pub fn alloc(bytes: usize) -> Result<Self> {
         match active() {
             Kind::Cpu => Ok(PinnedBuffer {
-                bytes,
                 inner: Pinned::Cpu(vec![0u8; bytes]),
             }),
             #[cfg(feature = "hip")]
             Kind::Hip => Ok(PinnedBuffer {
-                bytes,
                 inner: Pinned::Hip(
                     malleus_hip::PinnedBuffer::alloc(bytes).map_err(|e| DeviceError::new(e.to_string()))?,
                 ),
@@ -554,6 +538,7 @@ impl PinnedBuffer {
             }
             #[cfg(feature = "hip")]
             (Pinned::Hip(p), Buf::Hip(b)) => p.copy_to(len, b, dst_off).map_err(|e| DeviceError::new(e.to_string())),
+            #[cfg(feature = "hip")]
             _ => Err(DeviceError::new("pinned copy between two backends")),
         }
     }
@@ -618,7 +603,7 @@ impl Stream {
             St::Cpu => Err(DeviceError::new("cpu: graph capture is not supported")),
             #[cfg(feature = "hip")]
             St::Hip(s) => Ok(Graph {
-                inner: G::Hip(s.end_capture().map_err(|e| DeviceError::new(e.to_string()))?),
+                hip: s.end_capture().map_err(|e| DeviceError::new(e.to_string()))?,
             }),
         }
     }
@@ -640,55 +625,46 @@ impl Stream {
     }
 }
 
-enum G {
-    Cpu,
-    #[cfg(feature = "hip")]
-    Hip(malleus_hip::Graph),
-}
-
 pub struct Graph {
-    inner: G,
+    #[cfg(feature = "hip")]
+    hip: malleus_hip::Graph,
 }
 
 impl Graph {
     pub fn instantiate(&self) -> Result<GraphExec> {
-        match &self.inner {
-            G::Cpu => Err(DeviceError::new("cpu: graph capture is not supported")),
-            #[cfg(feature = "hip")]
-            G::Hip(g) => Ok(GraphExec {
-                inner: E::Hip(g.instantiate().map_err(|e| DeviceError::new(e.to_string()))?),
-            }),
-        }
+        #[cfg(feature = "hip")]
+        let out = Ok(GraphExec {
+            hip: self.hip.instantiate().map_err(|e| DeviceError::new(e.to_string()))?,
+        });
+        #[cfg(not(feature = "hip"))]
+        let out = Err(DeviceError::new("this build has no HIP backend (feature `hip` is off)"));
+        out
     }
 }
 
-enum E {
-    Cpu,
-    #[cfg(feature = "hip")]
-    Hip(malleus_hip::GraphExec),
-}
-
 pub struct GraphExec {
-    inner: E,
+    #[cfg(feature = "hip")]
+    hip: malleus_hip::GraphExec,
 }
 
 impl GraphExec {
     pub fn launch(&self, _s: &Stream) -> Result<()> {
-        match &self.inner {
-            E::Cpu => Err(DeviceError::new("cpu: graph capture is not supported")),
-            #[cfg(feature = "hip")]
-            E::Hip(e) => e
-                .launch(&malleus_hip::Stream::null())
-                .map_err(|e| DeviceError::new(e.to_string())),
-        }
+        #[cfg(feature = "hip")]
+        let out = self
+            .hip
+            .launch(&malleus_hip::Stream::null())
+            .map_err(|e| DeviceError::new(e.to_string()));
+        #[cfg(not(feature = "hip"))]
+        let out = Err(DeviceError::new("this build has no HIP backend (feature `hip` is off)"));
+        out
     }
 
     pub fn update(&self, _g: &Graph) -> Result<bool> {
-        match &self.inner {
-            E::Cpu => Err(DeviceError::new("cpu: graph capture is not supported")),
-            #[cfg(feature = "hip")]
-            E::Hip(_) => Ok(false),
-        }
+        #[cfg(feature = "hip")]
+        let out = Ok(false);
+        #[cfg(not(feature = "hip"))]
+        let out = Err(DeviceError::new("this build has no HIP backend (feature `hip` is off)"));
+        out
     }
 }
 
@@ -741,6 +717,7 @@ impl Event {
             }
             #[cfg(feature = "hip")]
             (Ev::Hip(e), Ev::Hip(s)) => e.elapsed_ms(s).map_err(|e| DeviceError::new(e.to_string())),
+            #[cfg(feature = "hip")]
             _ => Err(DeviceError::new("events of two backends")),
         }
     }
@@ -750,6 +727,7 @@ impl Event {
 /// then `malleus-model` keeps using `malleus-hip` directly, so the GPU build is untouched.
 #[derive(Debug)]
 pub struct Module {
+    #[allow(dead_code)]
     name: String,
 }
 

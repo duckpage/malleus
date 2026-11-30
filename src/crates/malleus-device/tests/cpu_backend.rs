@@ -40,7 +40,7 @@ fn a_kernel_runs_through_the_name() {
     let m = Module::load(&[]).expect("module");
     let k = m.function("bw_copy").expect("bw_copy exists on the CPU");
     let src = DeviceBuffer::from_slice(&[5u32; 16]).expect("src");
-    let mut dst = DeviceBuffer::zeroed(64).expect("dst");
+    let dst = DeviceBuffer::zeroed(64).expect("dst");
     // void bw_copy(uint4* dst, const uint4* src, uint64_t n)
     k.launch(
         (1, 1, 1),
@@ -118,4 +118,38 @@ fn an_unknown_kernel_fails_at_lookup() {
     let m = Module::load(&[]).expect("module");
     let err = m.function("gemm_wmma").expect_err("wmma has no CPU implementation");
     assert!(err.to_string().contains("no CPU implementation"), "{err}");
+}
+
+#[test]
+fn views_release_the_ledger_once_with_the_allocation() {
+    cpu();
+    let base = malleus_device::device_bytes_live();
+    let b = DeviceBuffer::alloc(4096).expect("alloc");
+    let after_alloc = malleus_device::device_bytes_live();
+    assert!(after_alloc > base, "the allocation is on the ledger");
+    let mut views = b.into_views(&[(0, 1024), (1024, 1024), (2048, 2048)]);
+    // Views share one allocation: the ledger must not move while the memory is still there.
+    assert_eq!(
+        malleus_device::device_bytes_live(),
+        after_alloc,
+        "views do not move the ledger"
+    );
+    let middle = views.remove(1);
+    drop(middle);
+    assert_eq!(
+        malleus_device::device_bytes_live(),
+        after_alloc,
+        "a dropped view does not free anything"
+    );
+    drop(views);
+    assert_eq!(
+        malleus_device::device_bytes_live(),
+        base,
+        "the last reference releases it once"
+    );
+    // ...and allocating again after that must not underflow the counter.
+    let again = DeviceBuffer::alloc(4096).expect("alloc");
+    assert_eq!(malleus_device::device_bytes_live(), base + 4096);
+    drop(again);
+    assert_eq!(malleus_device::device_bytes_live(), base);
 }

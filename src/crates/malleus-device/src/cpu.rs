@@ -31,6 +31,7 @@ impl Alloc {
         // SAFETY: the layout has a non-zero size.
         let ptr =
             NonNull::new(unsafe { alloc(layout) }).ok_or_else(|| DeviceError::new(format!("cpu alloc({size})")))?;
+        crate::note_alloc(layout.size());
         let a = Arc::new(Alloc { ptr, layout });
         registry()
             .lock()
@@ -46,10 +47,15 @@ impl Alloc {
     pub fn len(&self) -> usize {
         self.layout.size()
     }
+
+    pub fn is_empty(&self) -> bool {
+        self.layout.size() == 0
+    }
 }
 
 impl Drop for Alloc {
     fn drop(&mut self) {
+        crate::note_free(self.layout.size());
         // SAFETY: allocated with this exact layout in `Alloc::new`.
         unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
         registry().lock().unwrap().remove(&(self.ptr.as_ptr() as u64));
@@ -91,6 +97,10 @@ impl Buf {
         self.len
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     pub fn addr(&self) -> u64 {
         // SAFETY: `off` is inside the allocation by construction.
         unsafe { self.alloc.ptr().add(self.off) as u64 }
@@ -102,13 +112,17 @@ impl Buf {
 
     /// The bytes of the window, for a kernel that reads them.
     ///
-    /// SAFETY: the caller must not hold the slice across a mutation of the same window.
+    /// # Safety
+    ///
+    /// The caller must not hold the slice across a mutation of the same window.
     pub unsafe fn as_slice(&self) -> &[u8] {
         // SAFETY: the window is inside a live allocation.
         unsafe { std::slice::from_raw_parts(self.alloc.ptr().add(self.off), self.len) }
     }
 
-    /// SAFETY: as `as_slice`.
+    /// # Safety
+    ///
+    /// As `as_slice`, and no other reference to the window may be alive.
     #[allow(clippy::mut_from_ref)]
     pub unsafe fn as_mut_slice(&self) -> &mut [u8] {
         // SAFETY: the window is inside a live allocation.
