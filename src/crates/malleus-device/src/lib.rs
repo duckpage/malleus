@@ -140,10 +140,7 @@ pub fn devices() -> Result<Vec<DeviceInfo>> {
     match active() {
         Kind::Cpu => Ok(vec![DeviceInfo {
             index: 0,
-            name: format!(
-                "CPU ({} threads)",
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1)
-            ),
+            name: format!("CPU ({} threads)", cpu::threads()),
             arch: "cpu".to_string(),
         }]),
         #[cfg(feature = "hip")]

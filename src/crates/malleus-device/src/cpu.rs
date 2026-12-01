@@ -4,6 +4,7 @@
 //! that has to be enforced is that a pointer argument really points into a live allocation (issue #189: the #177
 //! mismatch class must be an error here, not memory read at random).
 
+use rayon::prelude::*;
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::HashMap;
 use std::ptr::NonNull;
@@ -65,6 +66,28 @@ impl Drop for Alloc {
 fn registry() -> &'static Mutex<HashMap<u64, Weak<Alloc>>> {
     static REG: OnceLock<Mutex<HashMap<u64, Weak<Alloc>>>> = OnceLock::new();
     REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// The workers a launch may use: `MALLEUS_CPU_THREADS`, else every core. The decode issues hundreds of small
+/// launches per token, so the pool is built once instead of one thread per launch.
+fn pool() -> &'static rayon::ThreadPool {
+    static POOL: OnceLock<rayon::ThreadPool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let n = std::env::var("MALLEUS_CPU_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |v| v.get()));
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(n)
+            .build()
+            .expect("build the CPU worker pool")
+    })
+}
+
+/// The worker count, for the banner and the gates' numbers.
+pub fn threads() -> usize {
+    pool().current_num_threads()
 }
 
 /// A window `[off, off + len)` into an allocation.
@@ -356,25 +379,43 @@ fn gemv_mls4(a: &mut Args) -> Result<()> {
     // SAFETY: the output window is live and sized `n` floats.
     // SAFETY: the output window is live, aligned and sized `n` floats.
     let y = unsafe { std::slice::from_raw_parts_mut(y.addr() as *mut f32, n) };
-    for row in 0..n {
-        let acc = row_mls4(
-            &w[row * (k / 2)..row * (k / 2) + k / 2],
-            &s[row * groups..(row + 1) * groups],
-            x,
-            k,
-            groups,
-        );
-        y[row] = if accumulate != 0 { y[row] + acc } else { acc };
-    }
+    pool().install(|| {
+        y.par_iter_mut().enumerate().for_each(|(row, out)| {
+            let acc = row_mls4(
+                &w[row * (k / 2)..row * (k / 2) + k / 2],
+                &s[row * groups..(row + 1) * groups],
+                x,
+                k,
+                groups,
+            );
+            *out = if accumulate != 0 { *out + acc } else { acc };
+        });
+    });
     Ok(())
 }
 
 /// One row of the decode GEMV: `sum_k (code - 8) * scale(k/128) * x[k]`.
 ///
-/// The scale is hoisted out of the inner loop (it changes once every 128 weights) and four partial sums run
-/// together, so the inner loop is a plain multiply-add over contiguous memory: on aarch64 that is what LLVM turns
-/// into NEON without hand-written intrinsics, and it is the shape the GPU kernel has too.
+/// The scale is hoisted out of the inner loop (it changes once every 128 weights). On aarch64 the inner loop is
+/// NEON: 16 bytes of codes are split into their low and high nibbles, the 32 activations are deinterleaved with
+/// `vld2q_f32`, and the products accumulate as f32. That is what the scalar shift was preventing the compiler from
+/// doing. Everywhere else the four-lane scalar loop below is the definition.
 fn row_mls4(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usize) -> f32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: the pointers stay inside the slices for the whole loop; the loads are 16-byte and 4-byte aligned
+        // by the format (rows of `k/2` bytes, `x` of `k` f32) and are unaligned loads anyway.
+        unsafe { row_mls4_neon(rowq, rowsc, x, k, groups) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        row_mls4_scalar(rowq, rowsc, x, k, groups)
+    }
+}
+
+/// The scalar four-lane form: the definition the NEON path has to reproduce.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn row_mls4_scalar(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usize) -> f32 {
     let mut total = 0f32;
     for (g, &sc) in rowsc.iter().enumerate().take(groups) {
         let scale = f16_bits(sc);
@@ -402,6 +443,59 @@ fn row_mls4(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usize) -> f
         total += tail * f16_bits(rowsc[groups]);
     }
     total
+}
+
+/// The NEON form of [`row_mls4_scalar`]. 128 codes (64 bytes) and 128 activations per scale group.
+#[cfg(target_arch = "aarch64")]
+unsafe fn row_mls4_neon(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usize) -> f32 {
+    // Edition 2024: an `unsafe fn` body is a safe context, and every intrinsic is `unsafe`.
+    unsafe {
+        use std::arch::aarch64::*;
+        let mut total = 0f32;
+        for (g, &sc) in rowsc.iter().enumerate().take(groups) {
+            let scale = f16_bits(sc);
+            let q = rowq.as_ptr().add(g * 64);
+            let xp = x.as_ptr().add(g * 128);
+            let mut acc = vdupq_n_f32(0.0);
+            for chunk in 0..4 {
+                // SAFETY: this group holds 128 codes and 128 activations; `chunk` stays inside both.
+                let bytes = vld1q_u8(q.add(chunk * 16));
+                let lo = vandq_u8(bytes, vdupq_n_u8(0x0f));
+                let hi = vshrq_n_u8(bytes, 4);
+                macro_rules! step {
+                    ($c:literal) => {{
+                        // Four low-nibble codes and four high-nibble codes per 8 activations.
+                        let clo = vextq_u8(lo, lo, 4 * $c);
+                        let chi = vextq_u8(hi, hi, 4 * $c);
+                        let u8x4_to_f32 = |v: uint8x8_t| -> float32x4_t {
+                            let f = vcvtq_f32_u32(vmovl_u16(vget_low_u16(vmovl_u8(v))));
+                            vsubq_f32(f, vdupq_n_f32(8.0))
+                        };
+                        let cf_lo = u8x4_to_f32(vget_low_u8(clo));
+                        let cf_hi = u8x4_to_f32(vget_low_u8(chi));
+                        let pair = vld2q_f32(xp.add(chunk * 32 + $c * 8));
+                        acc = vfmaq_f32(acc, cf_lo, pair.0);
+                        acc = vfmaq_f32(acc, cf_hi, pair.1);
+                    }};
+                }
+                step!(0);
+                step!(1);
+                step!(2);
+                step!(3);
+            }
+            total += vaddvq_f32(acc) * scale;
+        }
+        let done = groups * 128;
+        if done < k {
+            let mut tail = 0f32;
+            for kk in done..k {
+                let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
+                tail += (f32::from(code) - 8.0) * x[kk];
+            }
+            total += tail * f16_bits(rowsc[groups]);
+        }
+        total
+    }
 }
 
 /// fp16 -> fp32 without a crate: the scales are the only half values in the format.
@@ -590,16 +684,18 @@ fn gemv_mls4_l1(a: &mut Args) -> Result<()> {
             std::slice::from_raw_parts_mut(y.addr() as *mut f32, n),
         )
     };
-    for row in 0..n {
-        let v = row_mls4(
-            &w[row * (k / 2)..(row + 1) * (k / 2)],
-            &s[row * (k / 128)..(row + 1) * (k / 128)],
-            &x,
-            k,
-            k / 128,
-        );
-        y[row] = if acc != 0 { y[row] + v } else { v };
-    }
+    pool().install(|| {
+        y.par_iter_mut().enumerate().for_each(|(row, out)| {
+            let v = row_mls4(
+                &w[row * (k / 2)..(row + 1) * (k / 2)],
+                &s[row * (k / 128)..(row + 1) * (k / 128)],
+                &x,
+                k,
+                k / 128,
+            );
+            *out = if acc != 0 { *out + v } else { v };
+        });
+    });
     Ok(())
 }
 
@@ -667,14 +763,21 @@ fn gemv_mls4_m1(a: &mut Args) -> Result<()> {
         y3.as_ref()
             .map(|b| unsafe { std::slice::from_raw_parts_mut(b.addr() as *mut f32, b.len() / 4) }),
     ];
-    for row in 0..n {
-        let v = row_mls4(
-            &w[row * (k / 2)..(row + 1) * (k / 2)],
-            &s[row * (k / 128)..(row + 1) * (k / 128)],
-            &x,
-            k,
-            k / 128,
-        );
+    let vals: Vec<f32> = pool().install(|| {
+        (0..n)
+            .into_par_iter()
+            .map(|row| {
+                row_mls4(
+                    &w[row * (k / 2)..(row + 1) * (k / 2)],
+                    &s[row * (k / 128)..(row + 1) * (k / 128)],
+                    &x,
+                    k,
+                    k / 128,
+                )
+            })
+            .collect()
+    });
+    for (row, &v) in vals.iter().enumerate() {
         let (seg, at) = if o1 == 0 || row < b1 {
             (0, row)
         } else if row < b2 {
@@ -709,15 +812,21 @@ fn gemm_bf16(a: &mut Args) -> Result<()> {
     // SAFETY: every window is live and sized for the loops below.
     let (xv, wv, ov) = unsafe { (xv.as_slice(), wv.as_slice(), ov.as_mut_slice()) };
     for tt in 0..t {
-        for nn in 0..n {
-            let mut s = 0f32;
-            for kk in 0..k {
-                s += le_f32(xv, tt * k + kk) * bf16_val(le_u16(wv, nn * k + kk));
-            }
-            let at = tt * n + nn;
-            let v = if acc != 0 { le_f32(ov, at) + s } else { s };
-            put_f32(ov, at, v);
-        }
+        let row = &mut ov[tt * n * 4..(tt + 1) * n * 4];
+        pool().install(|| {
+            row.par_chunks_mut(4).enumerate().for_each(|(nn, slot)| {
+                let mut s = 0f32;
+                for kk in 0..k {
+                    s += le_f32(xv, tt * k + kk) * bf16_val(le_u16(wv, nn * k + kk));
+                }
+                let v = if acc != 0 {
+                    f32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]) + s
+                } else {
+                    s
+                };
+                slot.copy_from_slice(&v.to_le_bytes());
+            });
+        });
     }
     Ok(())
 }
