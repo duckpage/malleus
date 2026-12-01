@@ -1293,6 +1293,49 @@ fn every_cpu_kernel_has_the_argument_count_of_its_hip_signature() {
     }
 }
 
+/// Not a gate: the GEMV the decode actually launches (fused rotation, merged form is the same row loop) at a size
+/// worth timing. Run with
+/// `cargo test -p malleus-device --no-default-features --features cpu --release -- --ignored --nocapture gemv_mls4_decode_throughput`.
+#[test]
+#[ignore]
+fn gemv_mls4_decode_throughput() {
+    cpu();
+    let _g = only();
+    let (n, k) = (4096usize, 8192usize);
+    let (q, sc, x, signs) = mls4_fixture(n, k);
+    let bq = DeviceBuffer::from_slice(&q).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bs = DeviceBuffer::from_slice(&signs).expect("signs");
+    let bout = DeviceBuffer::zeroed(n * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    let kk = m.function("gemv_mls4_l1").expect("gemv_mls4_l1");
+    let args = [
+        (&bout).into(),
+        (&bx).into(),
+        (&bq).into(),
+        (&bsc).into(),
+        Arg::I32(1),
+        Arg::I32(n as i32),
+        Arg::I32(k as i32),
+        Arg::I32(0),
+        (&bs).into(),
+    ];
+    let bytes = (n * (k / 2)) as f64 / 1e9;
+    let mut best = f64::MAX;
+    for _ in 0..7 {
+        let t = std::time::Instant::now();
+        kk.launch((1, 1, 1), (1, 1, 1), 0, &Stream::null(), &args)
+            .expect("launch");
+        best = best.min(t.elapsed().as_secs_f64());
+    }
+    println!(
+        "gemv_mls4_l1 CPU: N={n} K={k}, {:.0} MB of 4-bit weights, {:.2} GB/s (best of 7), rotation + fp16 staging included",
+        bytes * 1e3,
+        bytes / best
+    );
+}
+
 /// Not a gate: the decode GEMV at a size worth timing, to have a number instead of an opinion. Run with
 /// `cargo test -p malleus-device --no-default-features --features cpu --release -- --ignored --nocapture gemv_throughput`.
 #[test]
