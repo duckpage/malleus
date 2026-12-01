@@ -13,9 +13,10 @@
 //! Differences by design, not by accident: on the CPU a launch is synchronous, `Stream::synchronize` is a no-op and
 //! graph capture is unsupported (nothing outside this crate captures today).
 
+use std::collections::HashSet;
 use std::fmt;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Instant;
 
 pub mod cpu;
@@ -48,6 +49,9 @@ pub enum Kind {
 }
 
 static ACTIVE: OnceLock<Kind> = OnceLock::new();
+/// The device index a spec asked for (`hip:N`): `select_device` needs it, and it comes from the same place the
+/// backend does, so `--device` and `MALLEUS_DEVICE` cannot disagree.
+static REQUESTED_INDEX: OnceLock<Option<i32>> = OnceLock::new();
 
 fn default_kind() -> Kind {
     if cfg!(feature = "hip") { Kind::Hip } else { Kind::Cpu }
@@ -59,15 +63,67 @@ pub fn init(kind: Kind) -> Result<()> {
     Ok(())
 }
 
-pub fn init_from_env() -> Result<()> {
-    let kind = match std::env::var("MALLEUS_DEVICE") {
-        Ok(v) if v.eq_ignore_ascii_case("cpu") => Kind::Cpu,
-        Ok(v) if v.eq_ignore_ascii_case("hip") || v.eq_ignore_ascii_case("gpu") => Kind::Hip,
-        Ok(v) if v.is_empty() => default_kind(),
-        Ok(v) => return Err(DeviceError::new(format!("MALLEUS_DEVICE={v}: expected `cpu` or `hip`"))),
-        Err(_) => default_kind(),
+/// Parses a device spec: `cpu`, `hip`, `gpu`, `hip:N`, `gpu:N`. An empty spec is the build's default.
+pub fn parse_spec(spec: &str) -> Result<(Kind, Option<i32>)> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Ok((default_kind(), None));
+    }
+    let (name, index) = match s.split_once(':') {
+        Some((n, i)) => {
+            let idx = i
+                .parse::<i32>()
+                .map_err(|_| DeviceError::new(format!("device `{spec}`: `{i}` is not a device index")))?;
+            (n, Some(idx))
+        }
+        None => (s, None),
     };
-    init(kind)
+    let kind = if name.eq_ignore_ascii_case("cpu") {
+        Kind::Cpu
+    } else if name.eq_ignore_ascii_case("hip") || name.eq_ignore_ascii_case("gpu") {
+        Kind::Hip
+    } else {
+        return Err(DeviceError::new(format!(
+            "device `{spec}`: expected `cpu`, `hip`, `gpu` or `hip:N`"
+        )));
+    };
+    if kind == Kind::Cpu && index.is_some() {
+        return Err(DeviceError::new(format!(
+            "device `{spec}`: the CPU has no device index"
+        )));
+    }
+    Ok((kind, index))
+}
+
+fn init_spec(spec: &str) -> Result<()> {
+    let (kind, index) = parse_spec(spec)?;
+    let _ = ACTIVE.set(kind);
+    let _ = REQUESTED_INDEX.set(index);
+    Ok(())
+}
+
+/// Selects the backend from `spec` when the caller has one (the CLI flag), otherwise from `MALLEUS_DEVICE`.
+pub fn init_from(spec: Option<&str>) -> Result<()> {
+    match spec {
+        Some(s) => init_spec(s),
+        None => init_from_env(),
+    }
+}
+
+pub fn init_from_env() -> Result<()> {
+    match std::env::var("MALLEUS_DEVICE") {
+        Ok(v) => init_spec(&v).map_err(|e| DeviceError::new(format!("MALLEUS_DEVICE: {e}"))),
+        Err(_) => {
+            let _ = ACTIVE.set(default_kind());
+            let _ = REQUESTED_INDEX.set(None);
+            Ok(())
+        }
+    }
+}
+
+/// The device index a spec named (`hip:N`), if any. `None` means "pick the only supported one".
+pub fn requested_index() -> Option<i32> {
+    *REQUESTED_INDEX.get().unwrap_or(&None)
 }
 
 pub fn active() -> Kind {
@@ -740,6 +796,18 @@ pub fn cpu_kernel_arities() -> Vec<(&'static str, usize)> {
 }
 
 /// Whether the active backend can run this kernel at all: the registry asks before it inserts a name.
+static TRACE_KERNELS: AtomicBool = AtomicBool::new(false);
+
+/// Debug switch (`--trace-kernels`): log every CPU launch once, and keep going when a kernel has no implementation.
+/// A run with it on produces meaningless output; the list of names, in launch order, is the point.
+pub fn set_trace_kernels(on: bool) {
+    TRACE_KERNELS.store(on, Ordering::Relaxed);
+}
+
+pub fn trace_kernels() -> bool {
+    TRACE_KERNELS.load(Ordering::Relaxed)
+}
+
 pub fn has_kernel(name: &str) -> bool {
     match active() {
         Kind::Cpu => cpu::lookup(name).is_ok(),
@@ -760,6 +828,8 @@ pub struct Module {
 
 pub struct Kernel {
     name: String,
+    /// CPU only: a name the trace asked for that has no implementation yet. It logs once and returns.
+    missing: bool,
     #[cfg(feature = "hip")]
     hip: Option<malleus_hip::Kernel>,
 }
@@ -806,13 +876,26 @@ impl Module {
             let k = m.function(name).map_err(|e| DeviceError::new(e.to_string()))?;
             return Ok(Kernel {
                 name: name.to_string(),
+                missing: false,
                 hip: Some(k),
             });
         }
-        // On the CPU the lookup fails early: an unknown name is a build mistake, not a runtime condition.
-        cpu::lookup(name)?;
+        // On the CPU the lookup fails early: an unknown name is a build mistake, not a runtime condition. Under the
+        // trace it is the answer we are looking for: record it, log it at the launch, and let the run go on.
+        if let Err(e) = cpu::lookup(name) {
+            if trace_kernels() {
+                return Ok(Kernel {
+                    name: name.to_string(),
+                    missing: true,
+                    #[cfg(feature = "hip")]
+                    hip: None,
+                });
+            }
+            return Err(e);
+        }
         Ok(Kernel {
             name: name.to_string(),
+            missing: false,
             #[cfg(feature = "hip")]
             hip: None,
         })
@@ -834,6 +917,22 @@ impl Kernel {
         s: &Stream,
         args: &[Arg],
     ) -> Result<()> {
+        if trace_kernels() && active() == Kind::Cpu {
+            static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+            if SEEN.lock().unwrap().insert(self.name.clone()) {
+                if self.missing {
+                    eprintln!(
+                        "kernel {} grid {:?} block {:?}: no CPU implementation yet",
+                        self.name, grid, block
+                    );
+                } else {
+                    eprintln!("kernel {} grid {:?} block {:?}", self.name, grid, block);
+                }
+            }
+        }
+        if self.missing {
+            return Ok(());
+        }
         #[cfg(feature = "hip")]
         if let Some(k) = &self.hip {
             let hips: Vec<malleus_hip::Arg> = args.iter().copied().map(to_hip).collect();
@@ -843,5 +942,22 @@ impl Kernel {
         }
         let _ = (grid, block, shared, s);
         cpu::launch(&self.name, grid, args)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_specs() {
+        assert_eq!(parse_spec("cpu").unwrap(), (Kind::Cpu, None));
+        assert_eq!(parse_spec(" CPU ").unwrap(), (Kind::Cpu, None));
+        assert_eq!(parse_spec("hip").unwrap(), (Kind::Hip, None));
+        assert_eq!(parse_spec("gpu:2").unwrap(), (Kind::Hip, Some(2)));
+        assert_eq!(parse_spec("").unwrap(), (default_kind(), None));
+        assert!(parse_spec("cpu:1").is_err());
+        assert!(parse_spec("hip:x").is_err());
+        assert!(parse_spec("vulkan").is_err());
     }
 }

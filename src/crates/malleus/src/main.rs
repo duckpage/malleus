@@ -35,6 +35,13 @@ struct Cli {
     /// `serve`/`run` load from it. Default: `$MALLEUS_MODELS_DIR`, else `$XDG_DATA_HOME/malleus/models`.
     #[arg(long, global = true, value_name = "DIR")]
     dir: Option<PathBuf>,
+    /// Backend: `cpu`, `hip` or `hip:N`. Default: `$MALLEUS_DEVICE`, else the build's default.
+    #[arg(long, global = true, value_name = "DEVICE")]
+    device: Option<String>,
+    /// Debug: on the CPU, log every kernel launch once and keep going when one has no CPU implementation. The output
+    /// of such a run is meaningless; the list of names, in launch order, is the point.
+    #[arg(long, global = true)]
+    trace_kernels: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -87,7 +94,7 @@ enum Cmd {
     },
     /// Delete the partial downloads an interrupted `pull` left behind
     Prune,
-    /// List HIP devices
+    /// List the devices the backend has: `cpu`, or the GPUs
     Devices,
     /// Per-position perplexity, top-1 agreement and KL against scripts/eval_ref.py
     Eval {
@@ -3951,9 +3958,11 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_device::Stream, rnd: &mut impl FnMu
 }
 
 fn main() -> Result<()> {
-    // One backend per process: `MALLEUS_DEVICE=cpu|hip` picks it, otherwise the build's default (the `hip` feature).
-    malleus_device::init_from_env()?;
+    // One backend per process: `--device cpu|hip[:N]`, else `MALLEUS_DEVICE`, else the build's default (the `hip`
+    // feature). The flag and the variable are read by the same function, so they cannot disagree.
     let cli = Cli::parse();
+    malleus_device::set_trace_kernels(cli.trace_kernels);
+    malleus_device::init_from(cli.device.as_deref())?;
     let dir = cli.dir.as_deref();
     match cli.cmd {
         Cmd::List { json } => models::list(&models::Layout::resolve(dir)?, json)?,
