@@ -12,6 +12,7 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 | `MALLEUS_HOST` | `0.0.0.0` | Address the API listens on. |
 | `MALLEUS_PORT` | `8090` | Port for the API (Chat Completions, Messages, `/health`). |
 | `MALLEUS_API_KEY` | string (off) | When set, every request needs `Authorization: Bearer <key>`. |
+| `MALLEUS_CPU_THREADS` | N, default every core | CPU backend: workers for the row loops (`gemv_mls4` and its fused-rotation forms, `gemm_bf16`). The decode GEMV (`gemv_mls4_l1`) went from 1.7 GB/s single-thread to 9.9 GB/s on 8 cores of the aarch64 box. |
 | `MALLEUS_CTX` | tokens or `auto`, default `32768` | Maximum context. Sizes the KV state, so it is the main memory dial. `auto` takes the largest context the memory pre-flight accepts with a 5 % margin, up to the default model's native window, and prints it at start-up. |
 | `MALLEUS_MAX_TOKENS` | tokens, default `8192` | Default reply budget when the request does not set `max_tokens`. |
 | `MALLEUS_DEFAULT_THINKING` | `true` / `false` (default `true`) | Reasoning on/off when the request does not say. |
