@@ -15,3 +15,9 @@ cpu = []
 
 [dependencies]
 malleus-hip = { path = "../malleus-hip", optional = true }
+# The CPU kernels reproduce the fp16 rounding of the device: the scales are fp16 and the staged activations of the
+# decode GEMV are fp16 too.
+half.workspace = true
+
+[dev-dependencies]
+half.workspace = true

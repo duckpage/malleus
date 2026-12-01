@@ -424,14 +424,400 @@ fn f16_bits(b: u16) -> f32 {
     f32::from_bits(f)
 }
 
+// ---- small helpers shared by the kernels below ----
+
+fn le_f32(b: &[u8], i: usize) -> f32 {
+    f32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+}
+
+fn le_u16(b: &[u8], i: usize) -> u16 {
+    u16::from_le_bytes([b[i * 2], b[i * 2 + 1]])
+}
+
+fn le_i32(b: &[u8], i: usize) -> i32 {
+    i32::from_le_bytes([b[i * 4], b[i * 4 + 1], b[i * 4 + 2], b[i * 4 + 3]])
+}
+
+fn put_f32(b: &mut [u8], i: usize, v: f32) {
+    b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_i32(b: &mut [u8], i: usize, v: i32) {
+    b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// bf16 is the top half of an f32, exactly.
+fn bf16_val(bits: u16) -> f32 {
+    f32::from_bits(u32::from(bits) << 16)
+}
+
+/// RNE to fp16 and back: the decode GEMV stages its rotated activations as `__half` before the packed dot.
+fn f16_round(v: f32) -> f32 {
+    half::f16::from_f32(v).to_f32()
+}
+
+/// Randomized Hadamard of 128-wide blocks, `out = H (signs * x) / sqrt(128)`: the rotation the fused-rotation GEMV
+/// applies to its input before staging it as fp16 (`hadamard128` and `gemv4_hl` in `quant.hip`).
+fn hadamard(x: &[u8], signs: &[u8], k: usize) -> Result<Vec<f32>> {
+    const S: f32 = 0.088_388_346;
+    let mut out = vec![0f32; k];
+    let mut cur = [0f32; 128];
+    let mut next = [0f32; 128];
+    for base in (0..k).step_by(128) {
+        for i in 0..128 {
+            cur[i] = le_f32(x, base + i) * f32::from(signs[i] as i8);
+        }
+        let mut h = 1;
+        while h < 128 {
+            for i in 0..128 {
+                let j = i ^ h;
+                next[i] = if i & h != 0 { cur[j] - cur[i] } else { cur[i] + cur[j] };
+            }
+            std::mem::swap(&mut cur, &mut next);
+            h <<= 1;
+        }
+        for i in 0..128 {
+            out[base + i] = cur[i] * S;
+        }
+    }
+    Ok(out)
+}
+
+/// The rotated input of a fused-rotation GEMV, rounded to fp16 as the staging buffer does. `signs == 0` means the
+/// caller already rotated it, which is how the Hy4 path calls `gemv_mls4_r1`.
+fn rotated_x(a: &Args, xr: u64, signs: u64, k: usize) -> Result<Vec<f32>> {
+    if !k.is_multiple_of(128) {
+        return Err(DeviceError::new(format!(
+            "kernel `{}`: K={k} is not a multiple of 128",
+            a.kernel
+        )));
+    }
+    let x = window_f32(xr, k, "kernel, argument xr")?;
+    // SAFETY: the window is live and sized `k`.
+    let xs = unsafe { x.as_slice() };
+    if signs == 0 {
+        return Ok((0..k).map(|i| f16_round(le_f32(xs, i))).collect());
+    }
+    let s = window(signs, 128, "kernel, argument signs")?;
+    // SAFETY: both windows are live and sized for `hadamard`; the signs are 128 bytes.
+    let ss = unsafe { s.as_slice() };
+    Ok(hadamard(xs, ss, k)?.into_iter().map(f16_round).collect())
+}
+
+/// `void embed_bf16(float* out, const bf16_t* table, const int* ids, int H)`: one row per block.
+fn embed_bf16(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let table = a.u64("table")?;
+    let ids = a.u64("ids")?;
+    let h = a.i32("H")?.max(0) as usize;
+    let rows = a.rows();
+    a.done()?;
+    let idv = window(ids, rows * 4, "kernel `embed_bf16`, argument 2 (ids)")?;
+    // SAFETY: the window is live and sized `rows` i32.
+    let idv = unsafe { idv.as_slice() };
+    let max_id = (0..rows).map(|r| le_i32(idv, r)).max().unwrap_or(0).max(0) as usize;
+    let tv = window(table, (max_id + 1) * h * 2, "kernel `embed_bf16`, argument 1 (table)")?;
+    let ov = window(out, rows * h * 4, "kernel `embed_bf16`, argument 0 (out)")?;
+    // SAFETY: both windows are live and sized for the loop below.
+    let (tv, ov) = unsafe { (tv.as_slice(), ov.as_mut_slice()) };
+    for r in 0..rows {
+        let id = le_i32(idv, r).max(0) as usize;
+        for i in 0..h {
+            put_f32(ov, r * h + i, bf16_val(le_u16(tv, id * h + i)));
+        }
+    }
+    Ok(())
+}
+
+/// `void rmsnorm(float* out, const float* x, const bf16_t* w, int n, float eps, int add_one)`: one row per block.
+fn rmsnorm(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let x = a.u64("x")?;
+    let w = a.u64("w")?;
+    let n = a.i32("n")?.max(0) as usize;
+    let eps = a.f32("eps")?;
+    let add_one = a.i32("add_one")?;
+    let rows = a.rows();
+    a.done()?;
+    let xv = window(x, rows * n * 4, "kernel `rmsnorm`, argument 1 (x)")?;
+    let wv = window(w, n * 2, "kernel `rmsnorm`, argument 2 (w)")?;
+    let ov = window(out, rows * n * 4, "kernel `rmsnorm`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loops below.
+    let (xv, wv, ov) = unsafe { (xv.as_slice(), wv.as_slice(), ov.as_mut_slice()) };
+    for r in 0..rows {
+        let mut ss = 0f64;
+        for d in 0..n {
+            let v = le_f32(xv, r * n + d);
+            ss += f64::from(v) * f64::from(v);
+        }
+        let inv = (1.0 / (ss / n.max(1) as f64 + f64::from(eps)).sqrt()) as f32;
+        for d in 0..n {
+            let one = if add_one != 0 { 1.0 } else { 0.0 };
+            let y = le_f32(xv, r * n + d) * inv * (bf16_val(le_u16(wv, d)) + one);
+            put_f32(ov, r * n + d, y);
+        }
+    }
+    Ok(())
+}
+
+/// `void gemv_mls4_l1(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N, int K,
+/// int acc, const int8_t* rs)`: the decode GEMV that rotates its input while staging it.
+fn gemv_mls4_l1(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let xr = a.u64("xr")?;
+    let q = a.u64("q")?;
+    let sc = a.u64("sc")?;
+    let t = a.i32("T")?;
+    let n = a.i32("N")?.max(0) as usize;
+    let k = a.i32("K")?.max(0) as usize;
+    let acc = a.i32("acc")?;
+    let signs = a.u64("rs")?;
+    a.done()?;
+    if t != 1 {
+        return Err(DeviceError::new(format!(
+            "kernel `gemv_mls4_l1`: T={t}, the CPU implementation carries the one-token decode path only"
+        )));
+    }
+    let x = rotated_x(a, xr, signs, k)?;
+    let w = window(q, n * (k / 2), "kernel `gemv_mls4_l1`, argument 2 (q)")?;
+    let s = window_u16(sc, n * (k / 128), "kernel `gemv_mls4_l1`, argument 3 (sc)")?;
+    let y = window_f32(out, n, "kernel `gemv_mls4_l1`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loop below.
+    let (w, s, y) = unsafe {
+        (
+            w.as_slice(),
+            std::slice::from_raw_parts(s.addr() as *const u16, n * (k / 128)),
+            std::slice::from_raw_parts_mut(y.addr() as *mut f32, n),
+        )
+    };
+    for row in 0..n {
+        let v = row_mls4(
+            &w[row * (k / 2)..(row + 1) * (k / 2)],
+            &s[row * (k / 128)..(row + 1) * (k / 128)],
+            &x,
+            k,
+            k / 128,
+        );
+        y[row] = if acc != 0 { y[row] + v } else { v };
+    }
+    Ok(())
+}
+
+/// `void gemv_mls4_r1(...)`: the same rotation and arithmetic, one output row per warp (a layout choice on the GPU).
+fn gemv_mls4_r1(a: &mut Args) -> Result<()> {
+    gemv_mls4_l1(a)
+}
+
+/// `void gemv_mls4_m1(float* out, float* o1, float* o2, float* o3, int b1, int b2, int b3, const float* xr,
+/// const uint8_t* q, const __half* sc, int T, int N, int K, const int8_t* rs)`: merged projections, one rotation.
+fn gemv_mls4_m1(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let o1 = a.u64("o1")?;
+    let o2 = a.u64("o2")?;
+    let o3 = a.u64("o3")?;
+    let b1 = a.i32("b1")?.max(0) as usize;
+    let b2 = a.i32("b2")?.max(0) as usize;
+    let b3 = a.i32("b3")?.max(0) as usize;
+    let xr = a.u64("xr")?;
+    let q = a.u64("q")?;
+    let sc = a.u64("sc")?;
+    let t = a.i32("T")?;
+    let n = a.i32("N")?.max(0) as usize;
+    let k = a.i32("K")?.max(0) as usize;
+    let signs = a.u64("rs")?;
+    a.done()?;
+    if t != 1 {
+        return Err(DeviceError::new(format!(
+            "kernel `gemv_mls4_m1`: T={t}, the CPU implementation carries the one-token decode path only"
+        )));
+    }
+    let x = rotated_x(a, xr, signs, k)?;
+    let w = window(q, n * (k / 2), "kernel `gemv_mls4_m1`, argument 8 (q)")?;
+    let s = window_u16(sc, n * (k / 128), "kernel `gemv_mls4_m1`, argument 9 (sc)")?;
+    // The segments are cumulative rows: [0,b1) to out, [b1,b2) to o1, [b2,b3) to o2, [b3,n) to o3.
+    let seg = |p: u64, len: usize, what: &str| -> Result<Option<Buf>> {
+        if p == 0 || len == 0 {
+            Ok(None)
+        } else {
+            Ok(Some(window_f32(p, len, what)?))
+        }
+    };
+    let y0 = window_f32(
+        out,
+        if o1 == 0 { n } else { b1 },
+        "kernel `gemv_mls4_m1`, argument 0 (out)",
+    )?;
+    let y1 = seg(o1, b2.saturating_sub(b1), "kernel `gemv_mls4_m1`, argument 1 (o1)")?;
+    let y2 = seg(o2, b3.saturating_sub(b2), "kernel `gemv_mls4_m1`, argument 2 (o2)")?;
+    let y3 = seg(o3, n.saturating_sub(b3), "kernel `gemv_mls4_m1`, argument 3 (o3)")?;
+    // SAFETY: every window is live and sized for the loop below.
+    let (w, s) = unsafe {
+        (
+            w.as_slice(),
+            std::slice::from_raw_parts(s.addr() as *const u16, n * (k / 128)),
+        )
+    };
+    // SAFETY: the segment windows are live and disjoint by construction.
+    let mut ys: [Option<&mut [f32]>; 4] = [
+        Some(unsafe { std::slice::from_raw_parts_mut(y0.addr() as *mut f32, y0.len() / 4) }),
+        y1.as_ref()
+            .map(|b| unsafe { std::slice::from_raw_parts_mut(b.addr() as *mut f32, b.len() / 4) }),
+        y2.as_ref()
+            .map(|b| unsafe { std::slice::from_raw_parts_mut(b.addr() as *mut f32, b.len() / 4) }),
+        y3.as_ref()
+            .map(|b| unsafe { std::slice::from_raw_parts_mut(b.addr() as *mut f32, b.len() / 4) }),
+    ];
+    for row in 0..n {
+        let v = row_mls4(
+            &w[row * (k / 2)..(row + 1) * (k / 2)],
+            &s[row * (k / 128)..(row + 1) * (k / 128)],
+            &x,
+            k,
+            k / 128,
+        );
+        let (seg, at) = if o1 == 0 || row < b1 {
+            (0, row)
+        } else if row < b2 {
+            (1, row - b1)
+        } else if row < b3 {
+            (2, row - b2)
+        } else {
+            (3, row - b3)
+        };
+        if let Some(dst) = ys[seg].as_mut()
+            && at < dst.len()
+        {
+            dst[at] = v;
+        }
+    }
+    Ok(())
+}
+
+/// `void gemm_bf16(float* out, const float* x, const bf16_t* W, int T, int N, int K, int accumulate)`.
+fn gemm_bf16(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let x = a.u64("x")?;
+    let w = a.u64("W")?;
+    let t = a.i32("T")?.max(0) as usize;
+    let n = a.i32("N")?.max(0) as usize;
+    let k = a.i32("K")?.max(0) as usize;
+    let acc = a.i32("accumulate")?;
+    a.done()?;
+    let xv = window(x, t * k * 4, "kernel `gemm_bf16`, argument 1 (x)")?;
+    let wv = window(w, n * k * 2, "kernel `gemm_bf16`, argument 2 (W)")?;
+    let ov = window(out, t * n * 4, "kernel `gemm_bf16`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loops below.
+    let (xv, wv, ov) = unsafe { (xv.as_slice(), wv.as_slice(), ov.as_mut_slice()) };
+    for tt in 0..t {
+        for nn in 0..n {
+            let mut s = 0f32;
+            for kk in 0..k {
+                s += le_f32(xv, tt * k + kk) * bf16_val(le_u16(wv, nn * k + kk));
+            }
+            let at = tt * n + nn;
+            let v = if acc != 0 { le_f32(ov, at) + s } else { s };
+            put_f32(ov, at, v);
+        }
+    }
+    Ok(())
+}
+
+/// `void silu_mul(float* out, const float* gate, const float* up, int n)`.
+fn silu_mul(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let gate = a.u64("gate")?;
+    let up = a.u64("up")?;
+    let n = a.i32("n")?.max(0) as usize;
+    a.done()?;
+    let g = window_f32(gate, n, "kernel `silu_mul`, argument 1 (gate)")?;
+    let u = window_f32(up, n, "kernel `silu_mul`, argument 2 (up)")?;
+    let o = window_f32(out, n, "kernel `silu_mul`, argument 0 (out)")?;
+    // SAFETY: the windows are live and sized `n`; out and gate may be the same buffer, read before written.
+    let (g, u, o) = unsafe {
+        (
+            std::slice::from_raw_parts(g.addr() as *const f32, n),
+            std::slice::from_raw_parts(u.addr() as *const f32, n),
+            std::slice::from_raw_parts_mut(o.addr() as *mut f32, n),
+        )
+    };
+    for i in 0..n {
+        let gv = g[i];
+        o[i] = gv / (1.0 + (-gv).exp()) * u[i];
+    }
+    Ok(())
+}
+
+/// `void attn_gate(float* attn, const float* qproj, int T, int nh)`.
+fn attn_gate(a: &mut Args) -> Result<()> {
+    let attn = a.u64("attn")?;
+    let qproj = a.u64("qproj")?;
+    let t = a.i32("T")?.max(0) as usize;
+    let nh = a.i32("nh")?.max(0) as usize;
+    a.done()?;
+    let n = t * nh * 256;
+    let av = window_f32(attn, n, "kernel `attn_gate`, argument 0 (attn)")?;
+    let qv = window_f32(qproj, t * nh * 512, "kernel `attn_gate`, argument 1 (qproj)")?;
+    // SAFETY: the windows are live and sized for the loop below.
+    let av = unsafe { std::slice::from_raw_parts_mut(av.addr() as *mut f32, n) };
+    let qv = unsafe { std::slice::from_raw_parts(qv.addr() as *const f32, t * nh * 512) };
+    for (i, slot) in av.iter_mut().enumerate() {
+        let h = (i / 256) % nh;
+        let d = i % 256;
+        let tt = i / (nh * 256);
+        let g = qv[tt * nh * 512 + h * 512 + 256 + d];
+        *slot *= 1.0 / (1.0 + (-g).exp());
+    }
+    Ok(())
+}
+
+/// `void logits_argmax(int* out, const float* x, int n)` and `..._rows`: first index of the maximum, ties by index.
+fn logits_argmax_rows(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let x = a.u64("x")?;
+    let n = a.i32("n")?.max(0) as usize;
+    let rows = a.rows();
+    a.done()?;
+    let xv = window(x, rows * n * 4, "kernel `logits_argmax_rows`, argument 1 (x)")?;
+    let ov = window(out, rows * 4, "kernel `logits_argmax_rows`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loop below.
+    let (xv, ov) = unsafe { (xv.as_slice(), ov.as_mut_slice()) };
+    for row in 0..rows {
+        let mut best = f32::NEG_INFINITY;
+        let mut idx = 0usize;
+        for i in 0..n {
+            let v = le_f32(xv, row * n + i);
+            if v > best || (v == best && i < idx) {
+                best = v;
+                idx = i;
+            }
+        }
+        put_i32(ov, row, idx as i32);
+    }
+    Ok(())
+}
+
+fn logits_argmax(a: &mut Args) -> Result<()> {
+    logits_argmax_rows(a)
+}
+
 /// The CPU kernel table: name, the argument count of the HIP signature, the implementation. The count is not
 /// documentation: a test parses `src/kernels/*.hip` and fails when it disagrees, which is the #201 class (three
 /// launches with argument lists from before a kernel changed) made impossible to repeat here.
 const TABLE: &[(&str, usize, Impl)] = &[
     ("bw_read", 3, bw_read),
     ("bw_copy", 3, bw_copy),
+    ("embed_bf16", 4, embed_bf16),
+    ("rmsnorm", 6, rmsnorm),
     ("gemv_mls4", 8, gemv_mls4),
+    ("gemv_mls4_l1", 9, gemv_mls4_l1),
+    ("gemv_mls4_r1", 9, gemv_mls4_r1),
+    ("gemv_mls4_m1", 14, gemv_mls4_m1),
+    ("gemm_bf16", 7, gemm_bf16),
+    ("silu_mul", 4, silu_mul),
     ("rmsnorm_gated", 6, rmsnorm_gated),
+    ("attn_gate", 4, attn_gate),
+    ("logits_argmax", 3, logits_argmax),
+    ("logits_argmax_rows", 3, logits_argmax_rows),
 ];
 
 /// The kernels this backend implements, with the argument count they are declared with on the GPU.
