@@ -314,6 +314,364 @@ fn rmsnorm_gated_matches_the_definition() {
     }
 }
 
+/// The embedding is a bf16 table lookup, one row per block.
+#[test]
+fn embed_bf16_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (rows, h) = (2usize, 4usize);
+    // bf16 1.0, 2.0, -1.0, 0.5: exactly representable.
+    let table: Vec<u16> = vec![0x3f80, 0x4000, 0xbf80, 0x3f00, 0x4040, 0x4080, 0xc040, 0x3e80];
+    let ids: Vec<i32> = vec![1, 0];
+    let bt = DeviceBuffer::from_slice(&table).expect("table");
+    let bi = DeviceBuffer::from_slice(&ids).expect("ids");
+    let bout = DeviceBuffer::zeroed(rows * h * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    m.function("embed_bf16")
+        .expect("embed_bf16")
+        .launch(
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[(&bout).into(), (&bt).into(), (&bi).into(), Arg::I32(h as i32)],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bout.download(rows * h).expect("download");
+    let want = [3.0f32, 4.0, -3.0, 0.25, 1.0, 2.0, -1.0, 0.5];
+    for (i, w) in want.iter().enumerate() {
+        assert!((got[i] - w).abs() < 1e-6, "i {i}: got {} want {w}", got[i]);
+    }
+}
+
+/// `out = x / rms(x) * (w + add_one)`, with `w` in bf16 and one row per block.
+#[test]
+fn rmsnorm_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (rows, n) = (2usize, 256usize);
+    let x: Vec<f32> = (0..rows * n).map(|i| ((i * 37 % 23) as f32 - 11.0) / 7.0).collect();
+    let w: Vec<u16> = (0..n).map(|i| if i % 2 == 0 { 0x3f80 } else { 0x3f00 }).collect();
+    let eps = 1e-6f32;
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bw = DeviceBuffer::from_slice(&w).expect("w");
+    let bout = DeviceBuffer::zeroed(rows * n * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    m.function("rmsnorm")
+        .expect("rmsnorm")
+        .launch(
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bout).into(),
+                (&bx).into(),
+                (&bw).into(),
+                Arg::I32(n as i32),
+                Arg::F32(eps),
+                Arg::I32(1),
+            ],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bout.download(rows * n).expect("download");
+    for r in 0..rows {
+        let ss: f64 = (0..n).map(|d| f64::from(x[r * n + d]).powi(2)).sum();
+        let inv = 1.0 / (ss / n as f64 + f64::from(eps)).sqrt();
+        for d in 0..n {
+            let wd = if d % 2 == 0 { 1.0f64 } else { 0.5 };
+            let want = f64::from(x[r * n + d]) * inv * (wd + 1.0);
+            let err = (f64::from(got[r * n + d]) - want).abs();
+            assert!(err < 1e-5, "row {r} d {d}: got {} want {want}", got[r * n + d]);
+        }
+    }
+}
+
+/// The fused-rotation GEMV: signs, 128-point Hadamard, stage as fp16, then the MLS4 row dot. Reference in f64.
+fn mls4_fixture(n: usize, k: usize) -> (Vec<u8>, Vec<u8>, Vec<f32>, Vec<i8>) {
+    let groups = k / 128;
+    let mut codes = vec![0u8; n * (k / 2)];
+    for (i, b) in codes.iter_mut().enumerate() {
+        *b = (((i * 37 + 11) % 16) as u8) | ((((i * 53 + 7) % 16) as u8) << 4);
+    }
+    let mut sc = vec![0u8; n * groups * 2];
+    for row in 0..n {
+        for g in 0..groups {
+            let bits: u16 = if (row + g) % 2 == 0 { 0x3c00 } else { 0x3800 };
+            sc[(row * groups + g) * 2..(row * groups + g) * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+    }
+    let x: Vec<f32> = (0..k).map(|i| ((i * 29 % 17) as f32 - 8.0) / 8.0).collect();
+    let signs: Vec<i8> = (0..128).map(|i| if (i * 7 + 3) % 5 == 0 { -1 } else { 1 }).collect();
+    (codes, sc, x, signs)
+}
+
+fn rotated_f64(x: &[f32], signs: &[i8], k: usize) -> Vec<f64> {
+    const S: f64 = 0.08838834764831845;
+    let mut out = vec![0f64; k];
+    for base in (0..k).step_by(128) {
+        let mut cur: Vec<f64> = (0..128).map(|i| f64::from(x[base + i]) * f64::from(signs[i])).collect();
+        let mut h = 1;
+        while h < 128 {
+            let mut next = vec![0f64; 128];
+            for i in 0..128 {
+                let j = i ^ h;
+                next[i] = if i & h != 0 { cur[j] - cur[i] } else { cur[i] + cur[j] };
+            }
+            cur = next;
+            h <<= 1;
+        }
+        for i in 0..128 {
+            out[base + i] = cur[i] * S;
+        }
+    }
+    out
+}
+
+#[test]
+fn gemv_mls4_fused_rotation_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (n, k) = (6usize, 256usize);
+    let (codes, sc, x, signs) = mls4_fixture(n, k);
+    let bq = DeviceBuffer::from_slice(&codes).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bs = DeviceBuffer::from_slice(&signs).expect("signs");
+    let bout = DeviceBuffer::zeroed(n * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    for name in ["gemv_mls4_l1", "gemv_mls4_r1"] {
+        m.function(name)
+            .expect(name)
+            .launch(
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                &Stream::null(),
+                &[
+                    (&bout).into(),
+                    (&bx).into(),
+                    (&bq).into(),
+                    (&bsc).into(),
+                    Arg::I32(1),
+                    Arg::I32(n as i32),
+                    Arg::I32(k as i32),
+                    Arg::I32(0),
+                    (&bs).into(),
+                ],
+            )
+            .expect("launch");
+        let got: Vec<f32> = bout.download(n).expect("download");
+        let rot = rotated_f64(&x, &signs, k);
+        for row in 0..n {
+            let mut want = 0f64;
+            for i in 0..k {
+                let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
+                let scale = if (row + i / 128) % 2 == 0 { 1.0f64 } else { 0.5 };
+                // The staging buffer rounds the rotated activation to fp16.
+                let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
+                want += f64::from(code as i32 - 8) * scale * xv;
+            }
+            let err = (f64::from(got[row]) - want).abs();
+            assert!(err < 1e-3, "{name} row {row}: got {} want {want} (err {err})", got[row]);
+        }
+    }
+}
+
+#[test]
+fn gemv_mls4_merged_maps_the_segments() {
+    cpu();
+    let _g = only();
+    let (n, k) = (6usize, 128usize);
+    let groups = 1usize;
+    let (codes, sc, x, signs) = mls4_fixture(n, k);
+    let bounds = [2usize, 4, 5];
+    let bq = DeviceBuffer::from_slice(&codes).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bs = DeviceBuffer::from_slice(&signs).expect("signs");
+    // out [0,2), o1 [2,4), o2 [4,5), o3 [5,6)
+    let b0 = DeviceBuffer::zeroed(bounds[0] * 4).expect("out");
+    let b1 = DeviceBuffer::zeroed((bounds[1] - bounds[0]) * 4).expect("o1");
+    let b2 = DeviceBuffer::zeroed((bounds[2] - bounds[1]) * 4).expect("o2");
+    let b3 = DeviceBuffer::zeroed((n - bounds[2]) * 4).expect("o3");
+    let m = Module::load(&[]).expect("module");
+    m.function("gemv_mls4_m1")
+        .expect("gemv_mls4_m1")
+        .launch(
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&b0).into(),
+                (&b1).into(),
+                (&b2).into(),
+                (&b3).into(),
+                Arg::I32(bounds[0] as i32),
+                Arg::I32(bounds[1] as i32),
+                Arg::I32(bounds[2] as i32),
+                (&bx).into(),
+                (&bq).into(),
+                (&bsc).into(),
+                Arg::I32(1),
+                Arg::I32(n as i32),
+                Arg::I32(k as i32),
+                (&bs).into(),
+            ],
+        )
+        .expect("launch");
+    let got = [
+        b0.download::<f32>(bounds[0]).expect("out"),
+        b1.download::<f32>(bounds[1] - bounds[0]).expect("o1"),
+        b2.download::<f32>(bounds[2] - bounds[1]).expect("o2"),
+        b3.download::<f32>(n - bounds[2]).expect("o3"),
+    ];
+    let rot = rotated_f64(&x, &signs, k);
+    for row in 0..n {
+        let mut want = 0f64;
+        for i in 0..k {
+            let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
+            let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
+            want += f64::from(code as i32 - 8) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
+        }
+        let (seg, at) = if row < bounds[0] {
+            (0, row)
+        } else if row < bounds[1] {
+            (1, row - bounds[0])
+        } else if row < bounds[2] {
+            (2, row - bounds[1])
+        } else {
+            (3, row - bounds[2])
+        };
+        let err = (f64::from(got[seg][at]) - want).abs();
+        assert!(err < 1e-3, "row {row}: got {} want {want}", got[seg][at]);
+    }
+    let _ = groups;
+}
+
+#[test]
+fn simple_kernels_match_their_definitions() {
+    cpu();
+    let _g = only();
+    let m = Module::load(&[]).expect("module");
+    // gemm_bf16: out[t,n] = sum_k x[t,k] * W[n,k]
+    let (t, n, k) = (2usize, 3usize, 4usize);
+    let x: Vec<f32> = (0..t * k).map(|i| (i as f32 - 3.0) / 4.0).collect();
+    let w: Vec<u16> = (0..n * k).map(|i| if i % 2 == 0 { 0x3f80 } else { 0x3f00 }).collect();
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bw = DeviceBuffer::from_slice(&w).expect("w");
+    let bo = DeviceBuffer::zeroed(t * n * 4).expect("out");
+    m.function("gemm_bf16")
+        .expect("gemm_bf16")
+        .launch(
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bo).into(),
+                (&bx).into(),
+                (&bw).into(),
+                Arg::I32(t as i32),
+                Arg::I32(n as i32),
+                Arg::I32(k as i32),
+                Arg::I32(0),
+            ],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bo.download(t * n).expect("download");
+    for tt in 0..t {
+        for nn in 0..n {
+            let mut want = 0f64;
+            for kk in 0..k {
+                let wv = if kk % 2 == 0 { 1.0 } else { 0.5 };
+                want += f64::from(x[tt * k + kk]) * wv;
+            }
+            let err = (f64::from(got[tt * n + nn]) - want).abs();
+            assert!(err < 1e-6, "gemm_bf16 {tt},{nn}: got {} want {want}", got[tt * n + nn]);
+        }
+    }
+
+    // silu_mul, in place on `gate`
+    let g: Vec<f32> = vec![0.5, -1.0, 2.0];
+    let u: Vec<f32> = vec![1.0, 2.0, -1.0];
+    let bg = DeviceBuffer::from_slice(&g).expect("gate");
+    let bu = DeviceBuffer::from_slice(&u).expect("up");
+    m.function("silu_mul")
+        .expect("silu_mul")
+        .launch(
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[(&bg).into(), (&bg).into(), (&bu).into(), Arg::I32(3)],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bg.download(3).expect("download");
+    for i in 0..3 {
+        let want = g[i] / (1.0 + (-g[i]).exp()) * u[i];
+        assert!((got[i] - want).abs() < 1e-6, "silu_mul {i}: got {} want {want}", got[i]);
+    }
+
+    // attn_gate: attn[t,h,d] *= sigmoid(qproj[t,h,256+d])
+    let (tt, nh) = (1usize, 2usize);
+    let mut attn = vec![2.0f32; tt * nh * 256];
+    let mut qp = vec![0f32; tt * nh * 512];
+    for (i, v) in qp.iter_mut().enumerate() {
+        *v = if i % 512 >= 256 { (i % 7) as f32 - 3.0 } else { 1.0 };
+    }
+    let ba = DeviceBuffer::from_slice(&attn).expect("attn");
+    let bq = DeviceBuffer::from_slice(&qp).expect("qproj");
+    m.function("attn_gate")
+        .expect("attn_gate")
+        .launch(
+            (1, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[(&ba).into(), (&bq).into(), Arg::I32(tt as i32), Arg::I32(nh as i32)],
+        )
+        .expect("launch");
+    got_attn(&ba, &mut attn, &qp, tt, nh);
+    let _ = &mut attn;
+
+    // logits_argmax and _rows: first maximum, ties by index
+    let rows = 2usize;
+    let cols = 5usize;
+    let logits: Vec<f32> = vec![0.1, 3.0, 3.0, 2.0, -1.0, -2.0, -3.0, -4.0, -5.0, -6.0];
+    let bl = DeviceBuffer::from_slice(&logits).expect("logits");
+    let bids = DeviceBuffer::zeroed(rows * 4).expect("ids");
+    m.function("logits_argmax_rows")
+        .expect("logits_argmax_rows")
+        .launch(
+            (rows as u32, 1, 1),
+            (1024, 1, 1),
+            0,
+            &Stream::null(),
+            &[(&bids).into(), (&bl).into(), Arg::I32(cols as i32)],
+        )
+        .expect("launch");
+    let ids: Vec<i32> = bids.download(rows).expect("download");
+    assert_eq!(ids, vec![1, 0]);
+}
+
+fn got_attn(b: &DeviceBuffer, orig: &mut [f32], qp: &[f32], t: usize, nh: usize) {
+    let got: Vec<f32> = b.download(t * nh * 256).expect("download");
+    for i in 0..t * nh * 256 {
+        let h = (i / 256) % nh;
+        let d = i % 256;
+        let tt = i / (nh * 256);
+        let want = orig[i] / (1.0 + (-qp[tt * nh * 512 + h * 512 + 256 + d]).exp());
+        assert!(
+            (got[i] - want).abs() < 1e-6,
+            "attn_gate {i}: got {} want {want}",
+            got[i]
+        );
+        orig[i] = got[i];
+    }
+}
+
 /// The #201 class, mechanically: three launches in `kernel-test` passed the argument lists their kernels had
 /// *before* a change, and `hipModuleLaunchKernel` walked them through the signature, so a stale list ran a wrong
 /// kernel instead of failing. Here every kernel the CPU implements is looked up in `src/kernels/*.hip` and the
@@ -324,18 +682,35 @@ fn every_cpu_kernel_has_the_argument_count_of_its_hip_signature() {
     let mut all = String::new();
     for entry in std::fs::read_dir(&dir).expect("kernels/").flatten() {
         if entry.path().extension().and_then(|e| e.to_str()) == Some("hip") {
-            all.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
-            all.push('\n');
+            // A doc comment can mention a kernel by name (`out = rmsnorm(x) * w`): only code declares one.
+            let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            for line in text.lines() {
+                all.push_str(line.split("//").next().unwrap_or(""));
+                all.push('\n');
+            }
         }
     }
 
     for (name, ours) in malleus_device::cpu_kernel_arities() {
-        let needle = format!("void {name}(");
-        let Some(at) = all.find(&needle) else {
+        // A declaration may carry `__launch_bounds__(…)` between `void` and the name, so match ` name(`: the
+        // `.hip` files declare kernels and do not call them.
+        let needle = format!(" {name}(");
+        // `gemv_mls4_l1` and `_m1` come from `GEMV4_HL(1)`: the declaration spells the number as `##TT`. Match the
+        // macro body, since the argument list is the one every instantiation is declared with.
+        let generated = name.trim_end_matches(|c: char| c.is_ascii_digit());
+        let macro_needle = format!(" {generated}##TT(");
+        let found = if all.contains(&needle) {
+            all.find(&needle).map(|at| (at, needle.len()))
+        } else if generated.len() < name.len() {
+            all.find(&macro_needle).map(|at| (at, macro_needle.len()))
+        } else {
+            None
+        };
+        let Some((at, matched)) = found else {
             panic!("`{name}` is implemented on the CPU and is not declared in any .hip file");
         };
         // Balance the parameter list from the opening parenthesis (signatures wrap over lines).
-        let open = at + needle.len() - 1;
+        let open = at + matched - 1;
         let mut depth = 0i32;
         let mut end = None;
         for (i, c) in all[open..].char_indices() {
