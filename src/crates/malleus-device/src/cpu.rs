@@ -732,18 +732,19 @@ fn silu_mul(a: &mut Args) -> Result<()> {
     let g = window_f32(gate, n, "kernel `silu_mul`, argument 1 (gate)")?;
     let u = window_f32(up, n, "kernel `silu_mul`, argument 2 (up)")?;
     let o = window_f32(out, n, "kernel `silu_mul`, argument 0 (out)")?;
-    // SAFETY: the windows are live and sized `n`; out and gate may be the same buffer, read before written.
-    let (g, u, o) = unsafe {
-        (
-            std::slice::from_raw_parts(g.addr() as *const f32, n),
-            std::slice::from_raw_parts(u.addr() as *const f32, n),
-            std::slice::from_raw_parts_mut(o.addr() as *mut f32, n),
-        )
-    };
-    for i in 0..n {
-        let gv = g[i];
-        o[i] = gv / (1.0 + (-gv).exp()) * u[i];
-    }
+    // SAFETY: the two input windows are live and sized `n`.
+    let (g, u) = unsafe { (g.as_slice(), u.as_slice()) };
+    // The kernel is in-place on `gate`, and an output slice aliasing an input one is not a thing in Rust: build
+    // the result first, then write it.
+    let y: Vec<f32> = (0..n)
+        .map(|i| {
+            let gv = le_f32(g, i);
+            gv / (1.0 + (-gv).exp()) * le_f32(u, i)
+        })
+        .collect();
+    // SAFETY: the output window is live and sized `n` floats.
+    let o = unsafe { std::slice::from_raw_parts_mut(o.addr() as *mut f32, n) };
+    o.copy_from_slice(&y);
     Ok(())
 }
 
@@ -800,6 +801,237 @@ fn logits_argmax(a: &mut Args) -> Result<()> {
     logits_argmax_rows(a)
 }
 
+/// `void conv_qk_norm(float* out, const float* in, const bf16_t* w, const float* state, int T, int C, int nk)`:
+/// depthwise causal conv (kernel 4) + SiLU per channel group of 128. The first `2 * nk` groups are the q and k
+/// heads and are L2-normalized here (q also by `1/sqrt(128)`).
+fn conv_qk_norm(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let inp = a.u64("in")?;
+    let w = a.u64("w")?;
+    let state = a.u64("state")?;
+    let t = a.i32("T")?.max(0) as usize;
+    let c = a.i32("C")?.max(0) as usize;
+    let nk = a.i32("nk")?.max(0) as usize;
+    a.done()?;
+    if !c.is_multiple_of(128) {
+        return Err(DeviceError::new(format!(
+            "kernel `conv_qk_norm`: C={c} is not a multiple of 128"
+        )));
+    }
+    let groups = c / 128;
+    let iv = window(inp, t * c * 4, "kernel `conv_qk_norm`, argument 1 (in)")?;
+    let wv = window(w, c * 4 * 2, "kernel `conv_qk_norm`, argument 2 (w)")?;
+    let sv = window(state, c * 3 * 4, "kernel `conv_qk_norm`, argument 3 (state)")?;
+    let ov = window(out, t * c * 4, "kernel `conv_qk_norm`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loops below.
+    let (iv, wv, sv, ov) = unsafe { (iv.as_slice(), wv.as_slice(), sv.as_slice(), ov.as_mut_slice()) };
+    for ti in 0..t {
+        for grp in 0..groups {
+            let mut y = [0f32; 128];
+            for (i, slot) in y.iter_mut().enumerate() {
+                let ch = grp * 128 + i;
+                let mut acc = 0f32;
+                for j in 0..4 {
+                    let p = ti as i64 - 3 + j as i64;
+                    let x = if p >= 0 {
+                        le_f32(iv, p as usize * c + ch)
+                    } else {
+                        le_f32(sv, ch * 3 + (p + 3) as usize)
+                    };
+                    acc += bf16_val(le_u16(wv, ch * 4 + j)) * x;
+                }
+                *slot = acc / (1.0 + (-acc).exp());
+            }
+            if grp < 2 * nk {
+                let mut ss = 0f32;
+                for v in &y {
+                    ss += v * v;
+                }
+                let inv = (ss + 1e-6).sqrt().recip();
+                let scale = if grp < nk { inv * (128f32).sqrt().recip() } else { inv };
+                for v in &mut y {
+                    *v *= scale;
+                }
+            }
+            for (i, v) in y.iter().enumerate() {
+                put_f32(ov, ti * c + grp * 128 + i, *v);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `void conv_state_save(const float* in, float* state, int T, int C, float* snaps)`: keeps the last 3 inputs.
+fn conv_state_save(a: &mut Args) -> Result<()> {
+    let inp = a.u64("in")?;
+    let state = a.u64("state")?;
+    let t = a.i32("T")?.max(0) as usize;
+    let c = a.i32("C")?.max(0) as usize;
+    let snaps = a.u64("snaps")?;
+    a.done()?;
+    let iv = window(inp, t * c * 4, "kernel `conv_state_save`, argument 0 (in)")?;
+    let sv = window(state, c * 3 * 4, "kernel `conv_state_save`, argument 1 (state)")?;
+    // SAFETY: both windows are live and sized for the loops below.
+    let (iv, sv) = unsafe { (iv.as_slice(), sv.as_mut_slice()) };
+    // The old state is the source of the negative positions, and the state is overwritten at the end.
+    let old: Vec<f32> = (0..c * 3).map(|i| le_f32(sv, i)).collect();
+    let conv_at = |p: i64, ch: usize| -> f32 {
+        if p >= 0 {
+            le_f32(iv, p as usize * c + ch)
+        } else {
+            old[ch * 3 + (p + 3) as usize]
+        }
+    };
+    if snaps != 0 {
+        let n = if t == 0 { 0 } else { (t - 1) * c * 3 };
+        let sv_snap = window(snaps, n * 4, "kernel `conv_state_save`, argument 4 (snaps)")?;
+        // SAFETY: the window is live and sized `(T-1)*C*3` floats.
+        let snap = unsafe { sv_snap.as_mut_slice() };
+        for s in 0..t.saturating_sub(1) {
+            for j in 0..3 {
+                for ch in 0..c {
+                    put_f32(snap, s * c * 3 + ch * 3 + j, conv_at(s as i64 - 2 + j as i64, ch));
+                }
+            }
+        }
+    }
+    for ch in 0..c {
+        for j in 0..3 {
+            put_f32(sv, ch * 3 + j, conv_at(t as i64 - 3 + j as i64, ch));
+        }
+    }
+    Ok(())
+}
+
+/// `void deltanet_gates(float* beta, float* g, const float* a, const float* b, const bf16_t* a_log,
+/// const bf16_t* dt_bias, int T, int H, int ld, int boff)`.
+fn deltanet_gates(a: &mut Args) -> Result<()> {
+    let beta = a.u64("beta")?;
+    let g = a.u64("g")?;
+    let av = a.u64("a")?;
+    let bv = a.u64("b")?;
+    let a_log = a.u64("a_log")?;
+    let dt_bias = a.u64("dt_bias")?;
+    let t = a.i32("T")?.max(0) as usize;
+    let h = a.i32("H")?.max(0) as usize;
+    let ld = a.i32("ld")?.max(0) as usize;
+    let boff = a.i32("boff")?.max(0) as usize;
+    a.done()?;
+    let n = t * h;
+    let av = window(av, t * ld * 4, "kernel `deltanet_gates`, argument 2 (a)")?;
+    let bv = window(bv, t * ld * 4, "kernel `deltanet_gates`, argument 3 (b)")?;
+    let al = window(a_log, h * 2, "kernel `deltanet_gates`, argument 4 (a_log)")?;
+    let db = window(dt_bias, h * 2, "kernel `deltanet_gates`, argument 5 (dt_bias)")?;
+    let bv_out = window(beta, n * 4, "kernel `deltanet_gates`, argument 0 (beta)")?;
+    let gv_out = window(g, n * 4, "kernel `deltanet_gates`, argument 1 (g)")?;
+    // SAFETY: every window is live and sized for the loop below.
+    let (av, bv, al, db, bo, go) = unsafe {
+        (
+            av.as_slice(),
+            bv.as_slice(),
+            al.as_slice(),
+            db.as_slice(),
+            bv_out.as_mut_slice(),
+            gv_out.as_mut_slice(),
+        )
+    };
+    for i in 0..n {
+        let hh = i % h;
+        let tt = i / h;
+        let b = le_f32(bv, tt * ld + boff + hh);
+        put_f32(bo, i, 1.0 / (1.0 + (-b).exp()));
+        let x = le_f32(av, tt * ld + hh) + bf16_val(le_u16(db, hh));
+        let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+        put_f32(go, i, -bf16_val(le_u16(al, hh)).exp() * sp);
+    }
+    Ok(())
+}
+
+/// `void deltanet_scan(float* out, const float* qkv, const float* beta, const float* g, float* state, int T,
+/// int nv, int nk, const float* pin, int np, float* pout)`: the gated delta rule over normalized q/k.
+///
+/// The state is `[nv][128 keys][128 values]`. A speculative record (`np > 0` or `pout`) is the verify path, which
+/// the CPU does not carry yet: `spec-exact` on the CPU is deferred (`#189`), so this fails naming it instead of
+/// writing a state that a later serial token would disagree with.
+fn deltanet_scan(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let qkv = a.u64("qkv")?;
+    let beta = a.u64("beta")?;
+    let g = a.u64("g")?;
+    let state = a.u64("state")?;
+    let t = a.i32("T")?.max(0) as usize;
+    let nv = a.i32("nv")?.max(0) as usize;
+    let nk = a.i32("nk")?.max(0) as usize;
+    let pin = a.u64("pin")?;
+    let np = a.i32("np")?.max(0) as usize;
+    let pout = a.u64("pout")?;
+    a.done()?;
+    if np > 0 || pout != 0 {
+        return Err(DeviceError::new(
+            "kernel `deltanet_scan`: the speculative record path is not implemented on the CPU yet \
+             (the serial decode is)",
+        ));
+    }
+    if nk == 0 || !nv.is_multiple_of(nk) {
+        return Err(DeviceError::new(format!(
+            "kernel `deltanet_scan`: nv={nv} is not a multiple of nk={nk}"
+        )));
+    }
+    let _ = pin;
+    let dim = nk * 256 + nv * 128;
+    let qv = window(qkv, t * dim * 4, "kernel `deltanet_scan`, argument 1 (qkv)")?;
+    let bv = window(beta, t * nv * 4, "kernel `deltanet_scan`, argument 2 (beta)")?;
+    let gv = window(g, t * nv * 4, "kernel `deltanet_scan`, argument 3 (g)")?;
+    let ov = window(out, t * nv * 128 * 4, "kernel `deltanet_scan`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loops below. The state is only read here; the final write
+    // opens its own window after this slice is gone.
+    let (qv, bv, gv, ov) = unsafe { (qv.as_slice(), bv.as_slice(), gv.as_slice(), ov.as_mut_slice()) };
+    let mut st: Vec<f32> = {
+        let sv = window(state, nv * 128 * 128 * 4, "kernel `deltanet_scan`, argument 4 (state)")?;
+        // SAFETY: the window is live and sized `nv * 128 * 128` floats.
+        let sv = unsafe { sv.as_slice() };
+        (0..nv * 128 * 128).map(|i| le_f32(sv, i)).collect()
+    };
+    for tt in 0..t {
+        for h in 0..nv {
+            let kh = h / (nv / nk);
+            let row = tt * dim;
+            let q: Vec<f32> = (0..128).map(|i| le_f32(qv, row + kh * 128 + i)).collect();
+            let k: Vec<f32> = (0..128).map(|i| le_f32(qv, row + nk * 128 + kh * 128 + i)).collect();
+            let v: Vec<f32> = (0..128).map(|i| le_f32(qv, row + nk * 256 + h * 128 + i)).collect();
+            let e = le_f32(gv, tt * nv + h).exp();
+            let b = le_f32(bv, tt * nv + h);
+            let base = h * 128 * 128;
+            for key in 0..128 {
+                for val in 0..128 {
+                    st[base + key * 128 + val] *= e;
+                }
+            }
+            for val in 0..128 {
+                let mut kv = 0f32;
+                for key in 0..128 {
+                    kv += st[base + key * 128 + val] * k[key];
+                }
+                let delta = b * (v[val] - kv);
+                let mut o = 0f32;
+                for key in 0..128 {
+                    let at = base + key * 128 + val;
+                    st[at] = k[key].mul_add(delta, st[at]);
+                    o += st[at] * q[key];
+                }
+                put_f32(ov, tt * nv * 128 + h * 128 + val, o);
+            }
+        }
+    }
+    let sm = window(state, nv * 128 * 128 * 4, "kernel `deltanet_scan`, argument 4 (state)")?;
+    // SAFETY: the window is live and sized `nv * 128 * 128` floats.
+    let sm = unsafe { sm.as_mut_slice() };
+    for (i, v) in st.iter().enumerate() {
+        put_f32(sm, i, *v);
+    }
+    Ok(())
+}
+
 /// The CPU kernel table: name, the argument count of the HIP signature, the implementation. The count is not
 /// documentation: a test parses `src/kernels/*.hip` and fails when it disagrees, which is the #201 class (three
 /// launches with argument lists from before a kernel changed) made impossible to repeat here.
@@ -818,6 +1050,10 @@ const TABLE: &[(&str, usize, Impl)] = &[
     ("attn_gate", 4, attn_gate),
     ("logits_argmax", 3, logits_argmax),
     ("logits_argmax_rows", 3, logits_argmax_rows),
+    ("conv_qk_norm", 7, conv_qk_norm),
+    ("conv_state_save", 5, conv_state_save),
+    ("deltanet_gates", 10, deltanet_gates),
+    ("deltanet_scan", 11, deltanet_scan),
 ];
 
 /// The kernels this backend implements, with the argument count they are declared with on the GPU.

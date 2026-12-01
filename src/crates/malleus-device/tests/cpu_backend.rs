@@ -672,6 +672,277 @@ fn got_attn(b: &DeviceBuffer, orig: &mut [f32], qp: &[f32], t: usize, nh: usize)
     }
 }
 
+/// `conv_qk_norm` (depthwise conv + SiLU + q/k L2 norm) and `conv_state_save` (the last 3 inputs).
+#[test]
+fn conv_qk_norm_and_state_save_match_the_definition() {
+    cpu();
+    let _g = only();
+    let (t, nk) = (2usize, 1usize);
+    let c = nk * 256 + 128; // q, k, v: three groups of 128
+    let w: Vec<u16> = (0..c * 4)
+        .map(|i| match i % 4 {
+            0 => 0x3f80, // 1.0
+            1 => 0x3f00, // 0.5
+            2 => 0xbf80, // -1.0
+            _ => 0x3e80, // 0.25
+        })
+        .collect();
+    let state: Vec<f32> = (0..c * 3).map(|i| ((i * 13 % 11) as f32 - 5.0) / 7.0).collect();
+    let x: Vec<f32> = (0..t * c).map(|i| ((i * 29 % 17) as f32 - 8.0) / 8.0).collect();
+    let bw = DeviceBuffer::from_slice(&w).expect("w");
+    let bs = DeviceBuffer::from_slice(&state).expect("state");
+    let bx = DeviceBuffer::from_slice(&x).expect("in");
+    let bo = DeviceBuffer::zeroed(t * c * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    m.function("conv_qk_norm")
+        .expect("conv_qk_norm")
+        .launch(
+            ((t * (c / 128)) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bo).into(),
+                (&bx).into(),
+                (&bw).into(),
+                (&bs).into(),
+                Arg::I32(t as i32),
+                Arg::I32(c as i32),
+                Arg::I32(nk as i32),
+            ],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bo.download(t * c).expect("download");
+    let wf = |i: usize| half::bf16::from_bits(w[i]).to_f32();
+    let mut want = vec![0f32; t * c];
+    for tt in 0..t {
+        for grp in 0..c / 128 {
+            let mut y = [0f32; 128];
+            for (i, slot) in y.iter_mut().enumerate() {
+                let ch = grp * 128 + i;
+                let mut acc = 0f32;
+                for j in 0..4 {
+                    let p = tt as i64 - 3 + j as i64;
+                    let xv = if p >= 0 {
+                        x[p as usize * c + ch]
+                    } else {
+                        state[ch * 3 + (p + 3) as usize]
+                    };
+                    acc += wf(ch * 4 + j) * xv;
+                }
+                *slot = acc / (1.0 + (-acc).exp());
+            }
+            if grp < 2 * nk {
+                let ss: f32 = y.iter().map(|v| v * v).sum();
+                let inv = (ss + 1e-6).sqrt().recip();
+                let scale = if grp < nk { inv * (128f32).sqrt().recip() } else { inv };
+                for v in &mut y {
+                    *v *= scale;
+                }
+            }
+            for (i, v) in y.iter().enumerate() {
+                want[tt * c + grp * 128 + i] = *v;
+            }
+        }
+    }
+    for i in 0..t * c {
+        assert!(
+            (got[i] - want[i]).abs() < 1e-5,
+            "conv_qk_norm {i}: got {} want {}",
+            got[i],
+            want[i]
+        );
+    }
+
+    // State: T=2 keeps [old2, in0, in1] per channel.
+    m.function("conv_state_save")
+        .expect("conv_state_save")
+        .launch(
+            (c.div_ceil(256) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bx).into(),
+                (&bs).into(),
+                Arg::I32(t as i32),
+                Arg::I32(c as i32),
+                Arg::U64(0),
+            ],
+        )
+        .expect("launch");
+    let st: Vec<f32> = bs.download(c * 3).expect("download");
+    for ch in 0..c {
+        assert!((st[ch * 3] - state[ch * 3 + 2]).abs() < 1e-6, "state {ch},0");
+        assert!((st[ch * 3 + 1] - x[ch]).abs() < 1e-6, "state {ch},1");
+        assert!((st[ch * 3 + 2] - x[c + ch]).abs() < 1e-6, "state {ch},2");
+    }
+}
+
+#[test]
+fn deltanet_gates_match_the_definition() {
+    cpu();
+    let _g = only();
+    let (t, h, ld, boff) = (2usize, 2usize, 2usize, 0usize);
+    let a: Vec<f32> = (0..t * ld).map(|i| (i as f32 - 2.5) / 3.0).collect();
+    let b: Vec<f32> = (0..t * ld).map(|i| (i as f32 * 1.5 - 1.0) / 2.0).collect();
+    let a_log: Vec<u16> = vec![0x3f80, 0x3f00]; // 1.0, 0.5
+    let dt: Vec<u16> = vec![0x3f00, 0x3e80]; // 0.5, 0.25
+    let ba = DeviceBuffer::from_slice(&a).expect("a");
+    let bb = DeviceBuffer::from_slice(&b).expect("b");
+    let bal = DeviceBuffer::from_slice(&a_log).expect("a_log");
+    let bdt = DeviceBuffer::from_slice(&dt).expect("dt");
+    let bbeta = DeviceBuffer::zeroed(t * h * 4).expect("beta");
+    let bg = DeviceBuffer::zeroed(t * h * 4).expect("g");
+    let m = Module::load(&[]).expect("module");
+    m.function("deltanet_gates")
+        .expect("deltanet_gates")
+        .launch(
+            ((t * h).div_ceil(256) as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bbeta).into(),
+                (&bg).into(),
+                (&ba).into(),
+                (&bb).into(),
+                (&bal).into(),
+                (&bdt).into(),
+                Arg::I32(t as i32),
+                Arg::I32(h as i32),
+                Arg::I32(ld as i32),
+                Arg::I32(boff as i32),
+            ],
+        )
+        .expect("launch");
+    let beta: Vec<f32> = bbeta.download(t * h).expect("download");
+    let g: Vec<f32> = bg.download(t * h).expect("download");
+    for i in 0..t * h {
+        let hh = i % h;
+        let tt = i / h;
+        let want_beta = 1.0 / (1.0 + (-b[tt * ld + boff + hh]).exp());
+        assert!((beta[i] - want_beta).abs() < 1e-6, "beta {i}");
+        let x = a[tt * ld + hh] + half::bf16::from_bits(dt[hh]).to_f32();
+        let sp = if x > 20.0 { x } else { (1.0 + x.exp()).ln() };
+        let want_g = -half::bf16::from_bits(a_log[hh]).to_f32().exp() * sp;
+        assert!((g[i] - want_g).abs() < 1e-6, "g {i}: got {} want {want_g}", g[i]);
+    }
+}
+
+#[test]
+fn deltanet_scan_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (t, nk, nv) = (2usize, 1usize, 1usize);
+    let dim = nk * 256 + nv * 128;
+    let qkv: Vec<f32> = (0..t * dim).map(|i| ((i * 31 % 19) as f32 - 9.0) / 9.0).collect();
+    let beta = vec![0.25f32, 0.75];
+    let g = vec![-0.5f32, -1.5];
+    let state: Vec<f32> = (0..nv * 128 * 128)
+        .map(|i| ((i * 17 % 13) as f32 - 6.0) / 6.0)
+        .collect();
+    let bq = DeviceBuffer::from_slice(&qkv).expect("qkv");
+    let bb = DeviceBuffer::from_slice(&beta).expect("beta");
+    let bg = DeviceBuffer::from_slice(&g).expect("g");
+    let bs = DeviceBuffer::from_slice(&state).expect("state");
+    let bo = DeviceBuffer::zeroed(t * nv * 128 * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    m.function("deltanet_scan")
+        .expect("deltanet_scan")
+        .launch(
+            ((nv * 8) as u32, 1, 1),
+            (32, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bo).into(),
+                (&bq).into(),
+                (&bb).into(),
+                (&bg).into(),
+                (&bs).into(),
+                Arg::I32(t as i32),
+                Arg::I32(nv as i32),
+                Arg::I32(nk as i32),
+                Arg::U64(0),
+                Arg::I32(0),
+                Arg::U64(0),
+            ],
+        )
+        .expect("launch");
+
+    let mut st: Vec<f64> = state.iter().map(|&v| f64::from(v)).collect();
+    let mut out = vec![0f32; t * nv * 128];
+    for tt in 0..t {
+        let row = tt * dim;
+        let q: Vec<f64> = (0..128).map(|i| f64::from(qkv[row + i])).collect();
+        let k: Vec<f64> = (0..128).map(|i| f64::from(qkv[row + nk * 128 + i])).collect();
+        let v: Vec<f64> = (0..128).map(|i| f64::from(qkv[row + nk * 256 + i])).collect();
+        let e = f64::from(g[tt]).exp();
+        let b = f64::from(beta[tt]);
+        for s in &mut st {
+            *s *= e;
+        }
+        for val in 0..128 {
+            let mut kv = 0f64;
+            for key in 0..128 {
+                kv += st[key * 128 + val] * k[key];
+            }
+            let delta = b * (v[val] - kv);
+            let mut o = 0f64;
+            for key in 0..128 {
+                st[key * 128 + val] += k[key] * delta;
+                o += st[key * 128 + val] * q[key];
+            }
+            out[tt * 128 + val] = o as f32;
+        }
+    }
+    let got_out: Vec<f32> = bo.download(t * nv * 128).expect("download");
+    let got_state: Vec<f32> = bs.download(nv * 128 * 128).expect("download");
+    for i in 0..t * 128 {
+        assert!(
+            (got_out[i] - out[i]).abs() < 2e-3,
+            "out {i}: got {} want {}",
+            got_out[i],
+            out[i]
+        );
+    }
+    for i in 0..st.len() {
+        assert!(
+            (f64::from(got_state[i]) - st[i]).abs() < 2e-2,
+            "state {i}: got {} want {}",
+            got_state[i],
+            st[i]
+        );
+    }
+
+    // The speculative record path is not carried on the CPU yet: it has to say so, not write a state.
+    let err = m
+        .function("deltanet_scan")
+        .expect("deltanet_scan")
+        .launch(
+            ((nv * 8) as u32, 1, 1),
+            (32, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bo).into(),
+                (&bq).into(),
+                (&bb).into(),
+                (&bg).into(),
+                (&bs).into(),
+                Arg::I32(t as i32),
+                Arg::I32(nv as i32),
+                Arg::I32(nk as i32),
+                Arg::U64(0),
+                Arg::I32(1),
+                Arg::U64(0),
+            ],
+        )
+        .expect_err("the speculative record path is not implemented");
+    assert!(err.to_string().contains("deltanet_scan"), "{err}");
+}
+
 /// The #201 class, mechanically: three launches in `kernel-test` passed the argument lists their kernels had
 /// *before* a change, and `hipModuleLaunchKernel` walked them through the signature, so a stale list ran a wrong
 /// kernel instead of failing. Here every kernel the CPU implements is looked up in `src/kernels/*.hip` and the
