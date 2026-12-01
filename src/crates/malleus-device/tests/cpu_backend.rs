@@ -943,6 +943,283 @@ fn deltanet_scan_matches_the_definition() {
     assert!(err.to_string().contains("deltanet_scan"), "{err}");
 }
 
+fn put_half(buf: &mut [u16], idx: usize, bits: u16) {
+    buf[idx] = bits;
+}
+
+fn kc_index(kh: usize, ctx: usize, key: usize, d: usize) -> usize {
+    kh * ctx * 256 + (key / 32) * 256 * 32 + (d / 8) * 256 + (key % 32) * 8 + (d % 8)
+}
+
+fn vt_index(kh: usize, ctx: usize, key: usize, d: usize) -> usize {
+    kh * ctx * 256 + (key / 32) * 256 * 32 + ((key % 32) / 8) * 256 * 8 + d * 8 + (key % 8)
+}
+
+/// `attn_prep`: RMSNorm of q/k, three-axis partial NeoX rope and the blocked fp16 K/V cache. The reference is
+/// independent and in f64; the cache is compared within one fp16 ulp.
+#[test]
+fn attn_prep_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (t, nh, nkv, ctx, rot, sec_h, sec_w) = (2usize, 2usize, 2usize, 64usize, 64usize, 8usize, 8usize);
+    let cache_pos0 = 3usize;
+    let qp: Vec<f32> = (0..t * nh * 512)
+        .map(|i| ((i * 37 % 23) as f32 - 11.0) / 11.0)
+        .collect();
+    let kp: Vec<f32> = (0..t * nkv * 256).map(|i| ((i * 29 % 19) as f32 - 9.0) / 9.0).collect();
+    let vp: Vec<f32> = (0..t * nkv * 256).map(|i| ((i * 17 % 13) as f32 - 6.0) / 6.0).collect();
+    let qn: Vec<u16> = (0..256)
+        .map(|i| {
+            if i % 3 == 0 {
+                0x3f80
+            } else if i % 3 == 1 {
+                0x3f00
+            } else {
+                0xbf80
+            }
+        })
+        .collect();
+    let kn: Vec<u16> = (0..256)
+        .map(|i| {
+            if i % 3 == 0 {
+                0x3f00
+            } else if i % 3 == 1 {
+                0xbf80
+            } else {
+                0x3f80
+            }
+        })
+        .collect();
+    // Different positions on the three axes: a section mix-up changes the angles.
+    let pos: Vec<i32> = vec![5, 7, 11, 13, 17, 19];
+    let half = rot / 2;
+    let invf: Vec<f32> = (0..half).map(|j| 0.1 / (j as f32 + 1.0)).collect();
+    let eps = 1e-6f32;
+    let theta = 1e6f32;
+    let bq = DeviceBuffer::from_slice(&qp).expect("qproj");
+    let bk = DeviceBuffer::from_slice(&kp).expect("kproj");
+    let bv = DeviceBuffer::from_slice(&vp).expect("vproj");
+    let bqn = DeviceBuffer::from_slice(&qn).expect("qn");
+    let bkn = DeviceBuffer::from_slice(&kn).expect("kn");
+    let bpos = DeviceBuffer::from_slice(&pos).expect("pos");
+    let bcp = DeviceBuffer::from_slice(&[cache_pos0 as i32]).expect("cache_pos0");
+    let binf = DeviceBuffer::from_slice(&invf).expect("invf");
+    let bo = DeviceBuffer::zeroed(t * nh * 256 * 4).expect("q_out");
+    let kc = vec![0u16; nkv * ctx * 256];
+    let vt = vec![0u16; nkv * ctx * 256];
+    let vr = vec![0u16; (cache_pos0 + t) * nkv * 256];
+    let bkc = DeviceBuffer::from_slice(&kc).expect("kc");
+    let bvt = DeviceBuffer::from_slice(&vt).expect("vt");
+    let bvr = DeviceBuffer::from_slice(&vr).expect("vr");
+    let m = Module::load(&[]).expect("module");
+    m.function("attn_prep")
+        .expect("attn_prep")
+        .launch(
+            (t as u32, (nh + nkv) as u32, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bo).into(),
+                (&bkc).into(),
+                (&bvt).into(),
+                (&bq).into(),
+                (&bk).into(),
+                (&bv).into(),
+                (&bqn).into(),
+                (&bkn).into(),
+                (&bpos).into(),
+                (&bcp).into(),
+                Arg::I32(nh as i32),
+                Arg::I32(nkv as i32),
+                Arg::F32(eps),
+                Arg::F32(theta),
+                Arg::I32(rot as i32),
+                Arg::I32(sec_h as i32),
+                Arg::I32(sec_w as i32),
+                Arg::I32(ctx as i32),
+                (&bvr).into(),
+                (&binf).into(),
+            ],
+        )
+        .expect("launch");
+    let got_q: Vec<f32> = bo.download(t * nh * 256).expect("download");
+    let got_kc: Vec<u16> = bkc.download(nkv * ctx * 256).expect("download");
+    let got_vt: Vec<u16> = bvt.download(nkv * ctx * 256).expect("download");
+    let got_vr: Vec<u16> = bvr.download((cache_pos0 + t) * nkv * 256).expect("download");
+
+    let bf = |bits: u16| half::bf16::from_bits(bits).to_f32();
+    let rope = |x: &[f32], ti: usize, w: &[u16]| -> Vec<f32> {
+        let mut y = vec![0f32; 256];
+        let ss: f64 = x.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+        let inv = (1.0 / (ss / 256.0 + f64::from(eps)).sqrt()) as f32;
+        for d in 0..256 {
+            y[d] = x[d] * inv * (1.0 + bf(w[d]));
+        }
+        let mut ys = y.clone();
+        for d in 0..rot {
+            let j = d % half;
+            let axis = if j % 3 == 1 && j < sec_h * 3 {
+                1
+            } else if j % 3 == 2 && j < sec_w * 3 {
+                2
+            } else {
+                0
+            };
+            let p = f64::from(pos[ti * 3 + axis]);
+            let ang = p * f64::from(invf[j]);
+            let (s, c) = ang.sin_cos();
+            let (s, c) = (s as f32, c as f32);
+            ys[d] = if d < half {
+                y[d] * c - y[d + half] * s
+            } else {
+                y[d] * c + y[d - half] * s
+            };
+        }
+        ys
+    };
+    let close_q = |got: f32, want: f32, what: &str| {
+        let tol = 1e-4 * want.abs().max(1.0);
+        assert!((got - want).abs() <= tol, "{what}: got {got} want {want}");
+    };
+    let close_f16 = |got: u16, want: f32, what: &str| {
+        let want_bits = half::f16::from_f32(want);
+        let next = half::f16::from_bits(want_bits.to_bits().wrapping_add(1)).to_f32();
+        let ulp = (next - want_bits.to_f32()).abs().max(1e-7);
+        let g = half::f16::from_bits(got).to_f32();
+        assert!(
+            (g - want_bits.to_f32()).abs() <= ulp * 1.5,
+            "{what}: got {g} (0x{got:04x}) want {want_bits} (0x{:04x})",
+            want_bits.to_bits()
+        );
+    };
+
+    for ti in 0..t {
+        for hh in 0..nh {
+            let row = &qp[(ti * nh + hh) * 512..(ti * nh + hh) * 512 + 256];
+            let want = rope(row, ti, &qn);
+            for d in 0..256 {
+                close_q(got_q[(ti * nh + hh) * 256 + d], want[d], &format!("q {ti},{hh},{d}"));
+            }
+        }
+        for kh in 0..nkv {
+            let row = &kp[(ti * nkv + kh) * 256..(ti * nkv + kh) * 256 + 256];
+            let want = rope(row, ti, &kn);
+            let p = cache_pos0 + ti;
+            for d in 0..256 {
+                close_f16(got_kc[kc_index(kh, ctx, p, d)], want[d], &format!("kc {ti},{kh},{d}"));
+                let vbits = half::f16::from_f32(vp[(ti * nkv + kh) * 256 + d]);
+                close_f16(
+                    got_vt[vt_index(kh, ctx, p, d)],
+                    vbits.to_f32(),
+                    &format!("vt {ti},{kh},{d}"),
+                );
+                let vr_at = (p * nkv + kh) * 256 + d;
+                close_f16(got_vr[vr_at], vbits.to_f32(), &format!("vr {ti},{kh},{d}"));
+            }
+        }
+    }
+}
+
+/// Split-key attention and its combine: flash-decoding over 256-key splits, GQA head mapping, fp16 K/V layouts.
+#[test]
+fn attention_split_and_combine_match_the_definition() {
+    cpu();
+    let _g = only();
+    let (nh, nkv, ctx, cache_pos0, t) = (4usize, 2usize, 512usize, 300usize, 1usize);
+    let nsplit = (cache_pos0 + t).div_ceil(256);
+    assert_eq!(nsplit, 2);
+    let nkeys = cache_pos0 + t;
+    let mut kc = vec![0u16; nkv * ctx * 256];
+    let mut vt = vec![0u16; nkv * ctx * 256];
+    for kh in 0..nkv {
+        for key in 0..nkeys {
+            for d in 0..256 {
+                let k = ((kh * 131 + key * 17 + d * 7) % 29) as f32 / 29.0 - 0.5;
+                put_half(&mut kc, kc_index(kh, ctx, key, d), half::f16::from_f32(k).to_bits());
+                let v = ((kh * 71 + key * 13 + d * 5) % 31) as f32 / 31.0 - 0.5;
+                put_half(&mut vt, vt_index(kh, ctx, key, d), half::f16::from_f32(v).to_bits());
+            }
+        }
+    }
+    let q: Vec<f32> = (0..nh * 256).map(|i| ((i * 23 % 17) as f32 - 8.0) / 8.0).collect();
+    let scale = 0.1f32;
+    let bq = DeviceBuffer::from_slice(&q).expect("q");
+    let bkc = DeviceBuffer::from_slice(&kc).expect("kc");
+    let bvt = DeviceBuffer::from_slice(&vt).expect("vt");
+    let bcp = DeviceBuffer::from_slice(&[cache_pos0 as i32]).expect("cache_pos0");
+    let part = DeviceBuffer::zeroed(nh * nsplit * 258 * 4).expect("part");
+    let out = DeviceBuffer::zeroed(nh * 256 * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    m.function("attention_split")
+        .expect("attention_split")
+        .launch(
+            (nh as u32, nsplit as u32, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&part).into(),
+                (&bq).into(),
+                (&bkc).into(),
+                (&bvt).into(),
+                (&bcp).into(),
+                Arg::I32(nh as i32),
+                Arg::I32(nkv as i32),
+                Arg::F32(scale),
+                Arg::I32(ctx as i32),
+                Arg::I32(nsplit as i32),
+                Arg::U64(0),
+                Arg::I32(1),
+                Arg::I32(1),
+            ],
+        )
+        .expect("launch");
+    m.function("attention_combine")
+        .expect("attention_combine")
+        .launch(
+            (nh as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[(&out).into(), (&part).into(), Arg::I32(nsplit as i32)],
+        )
+        .expect("launch");
+    let got: Vec<f32> = out.download(nh * 256).expect("download");
+    for h in 0..nh {
+        let kh = h / (nh / nkv);
+        let mut sc = vec![0f64; nkeys];
+        let mut m = f64::NEG_INFINITY;
+        for key in 0..nkeys {
+            let mut s = 0f64;
+            for d in 0..256 {
+                let kv = half::f16::from_bits(kc[kc_index(kh, ctx, key, d)]).to_f32();
+                s += f64::from(q[h * 256 + d]) * f64::from(scale) * f64::from(kv);
+            }
+            sc[key] = s;
+            m = m.max(s);
+        }
+        let mut l = 0f64;
+        let mut o = vec![0f64; 256];
+        for key in 0..nkeys {
+            let p = (sc[key] - m).exp();
+            l += p;
+            for d in 0..256 {
+                let vv = half::f16::from_bits(vt[vt_index(kh, ctx, key, d)]).to_f32();
+                o[d] += p * f64::from(vv);
+            }
+        }
+        for d in 0..256 {
+            let want = o[d] / l;
+            assert!(
+                (f64::from(got[h * 256 + d]) - want).abs() < 2e-3,
+                "h {h} d {d}: got {} want {want}",
+                got[h * 256 + d]
+            );
+        }
+    }
+}
+
 /// The #201 class, mechanically: three launches in `kernel-test` passed the argument lists their kernels had
 /// *before* a change, and `hipModuleLaunchKernel` walked them through the signature, so a stale list ran a wrong
 /// kernel instead of failing. Here every kernel the CPU implements is looked up in `src/kernels/*.hip` and the

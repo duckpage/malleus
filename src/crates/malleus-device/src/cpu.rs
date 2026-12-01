@@ -1032,6 +1032,310 @@ fn deltanet_scan(a: &mut Args) -> Result<()> {
     Ok(())
 }
 
+fn put_u16(b: &mut [u8], i: usize, v: u16) {
+    b[i * 2..i * 2 + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn h16(bits: u16) -> f32 {
+    half::f16::from_bits(bits).to_f32()
+}
+
+fn f16(v: f32) -> u16 {
+    half::f16::from_f32(v).to_bits()
+}
+
+/// `void attn_prep(float* q_out, _Float16* kc, _Float16* vt, const float* qproj, const float* kproj,
+/// const float* vproj, const bf16_t* qn_w, const bf16_t* kn_w, const int* pos, const int* cache_pos0p, int nh,
+/// int nkv, float eps, float theta, int rot, int sec_h, int sec_w, int ctx, _Float16* vr, const float* invf)`:
+/// per (token, head) RMSNorm of q/k, partial NeoX M-RoPE, and the fp16 KV cache writes in the blocked layouts.
+fn attn_prep(a: &mut Args) -> Result<()> {
+    let q_out = a.u64("q_out")?;
+    let kc = a.u64("kc")?;
+    let vt = a.u64("vt")?;
+    let qproj = a.u64("qproj")?;
+    let kproj = a.u64("kproj")?;
+    let vproj = a.u64("vproj")?;
+    let qn_w = a.u64("qn_w")?;
+    let kn_w = a.u64("kn_w")?;
+    let pos = a.u64("pos")?;
+    let cache_pos0p = a.u64("cache_pos0p")?;
+    let nh = a.i32("nh")?.max(0) as usize;
+    let nkv = a.i32("nkv")?.max(0) as usize;
+    let eps = a.f32("eps")?;
+    let theta = a.f32("theta")?;
+    let rot = a.i32("rot")?.max(0) as usize;
+    let sec_h = a.i32("sec_h")?.max(0) as usize;
+    let sec_w = a.i32("sec_w")?.max(0) as usize;
+    let ctx = a.i32("ctx")?.max(0) as usize;
+    let vr = a.u64("vr")?;
+    let invf = a.u64("invf")?;
+    let t = a.rows();
+    a.done()?;
+    let cp = window(cache_pos0p, 4, "kernel `attn_prep`, argument 9 (cache_pos0p)")?;
+    // SAFETY: the window is live and sized one i32.
+    let cache_pos0 = le_i32(unsafe { cp.as_slice() }, 0).max(0) as usize;
+    let qov = window(q_out, t * nh * 256 * 4, "kernel `attn_prep`, argument 0 (q_out)")?;
+    let kcv = window(kc, nkv * ctx * 256 * 2, "kernel `attn_prep`, argument 1 (kc)")?;
+    let vtv = window(vt, nkv * ctx * 256 * 2, "kernel `attn_prep`, argument 2 (vt)")?;
+    let qpv = window(qproj, t * nh * 512 * 4, "kernel `attn_prep`, argument 3 (qproj)")?;
+    let kpv = window(kproj, t * nkv * 256 * 4, "kernel `attn_prep`, argument 4 (kproj)")?;
+    let vpv = window(vproj, t * nkv * 256 * 4, "kernel `attn_prep`, argument 5 (vproj)")?;
+    let qnv = window(qn_w, 256 * 2, "kernel `attn_prep`, argument 6 (qn_w)")?;
+    let knv = window(kn_w, 256 * 2, "kernel `attn_prep`, argument 7 (kn_w)")?;
+    let posv = window(pos, t * 3 * 4, "kernel `attn_prep`, argument 8 (pos)")?;
+    let vrv = if vr == 0 {
+        None
+    } else {
+        Some(window(
+            vr,
+            (cache_pos0 + t) * nkv * 256 * 2,
+            "kernel `attn_prep`, argument 18 (vr)",
+        )?)
+    };
+    let invfv = if invf == 0 {
+        None
+    } else {
+        Some(window(invf, (rot / 2) * 4, "kernel `attn_prep`, argument 19 (invf)")?)
+    };
+    // SAFETY: every window is live and sized for the loops below.
+    let (qov, kcv, vtv, qpv, kpv, vpv, qnv, knv, posv, mut vrv, invfv) = unsafe {
+        (
+            qov.as_mut_slice(),
+            kcv.as_mut_slice(),
+            vtv.as_mut_slice(),
+            qpv.as_slice(),
+            kpv.as_slice(),
+            vpv.as_slice(),
+            qnv.as_slice(),
+            knv.as_slice(),
+            posv.as_slice(),
+            vrv.as_ref().map(|b| b.as_mut_slice()),
+            invfv.as_ref().map(|b| b.as_slice()),
+        )
+    };
+    let half = rot / 2;
+    for ti in 0..t {
+        for hh in 0..nh + nkv {
+            let is_q = hh < nh;
+            let kh = hh.saturating_sub(nh);
+            let mut xs = [0f32; 256];
+            let mut ss = 0f64;
+            for (d, slot) in xs.iter_mut().enumerate() {
+                let x = if is_q {
+                    le_f32(qpv, (ti * nh + hh) * 512 + d)
+                } else {
+                    le_f32(kpv, (ti * nkv + kh) * 256 + d)
+                };
+                *slot = x;
+                ss += f64::from(x) * f64::from(x);
+            }
+            let inv = (1.0 / (ss / 256.0 + f64::from(eps)).sqrt()) as f32;
+            for (d, slot) in xs.iter_mut().enumerate() {
+                let w = if is_q { le_u16(qnv, d) } else { le_u16(knv, d) };
+                *slot = *slot * inv * (1.0 + bf16_val(w));
+            }
+            // Partial NeoX rope with the three M-RoPE axes, as `attn_prep` computes it. The rotated values go to a
+            // second array: the second half of a pair reads the first half of the *unrotated* row.
+            let mut ys = xs;
+            for (d, slot) in ys.iter_mut().enumerate().take(rot) {
+                let j = d % half;
+                let mut axis = 0usize;
+                if j % 3 == 1 && j < sec_h * 3 {
+                    axis = 1;
+                } else if j % 3 == 2 && j < sec_w * 3 {
+                    axis = 2;
+                }
+                let p = le_i32(posv, ti * 3 + axis) as f32;
+                let inv_freq = match invfv {
+                    Some(v) => le_f32(v, j),
+                    None => 1.0 / theta.powf(2.0 * j as f32 / rot as f32),
+                };
+                let (s, c) = (p * inv_freq).sin_cos();
+                *slot = if d < half {
+                    xs[d] * c - xs[d + half] * s
+                } else {
+                    xs[d] * c + xs[d - half] * s
+                };
+            }
+            xs = ys;
+            if is_q {
+                for (d, &v) in xs.iter().enumerate() {
+                    put_f32(qov, (ti * nh + hh) * 256 + d, v);
+                }
+            } else {
+                let p = cache_pos0 + ti;
+                for (d, &v) in xs.iter().enumerate() {
+                    let at = kh * ctx * 256 + (p / 32) * 256 * 32 + (d / 8) * 256 + (p % 32) * 8 + (d % 8);
+                    put_u16(kcv, at, f16(v));
+                    let av = kh * ctx * 256 + (p / 32) * 256 * 32 + ((p % 32) / 8) * 256 * 8 + d * 8 + (p % 8);
+                    let vbits = f16(le_f32(vpv, (ti * nkv + kh) * 256 + d));
+                    put_u16(vtv, av, vbits);
+                    if let Some(r) = vrv.as_deref_mut() {
+                        put_u16(r, (p * nkv + kh) * 256 + d, vbits);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `void attention_split(float* part, const float* q, const _Float16* kc, const _Float16* vtc,
+/// const int* cache_pos0p, int nh, int nkv, float scale, int ctx, int nsplit, const uint32_t* sel, int W, int R)`.
+fn attention_split(a: &mut Args) -> Result<()> {
+    let part = a.u64("part")?;
+    let q = a.u64("q")?;
+    let kc = a.u64("kc")?;
+    let vtc = a.u64("vtc")?;
+    let cache_pos0p = a.u64("cache_pos0p")?;
+    let nh = a.i32("nh")?.max(0) as usize;
+    let nkv = a.i32("nkv")?.max(0) as usize;
+    let scale = a.f32("scale")?;
+    let ctx = a.i32("ctx")?.max(0) as usize;
+    let nsplit = a.i32("nsplit")?.max(0) as usize;
+    let sel = a.u64("sel")?;
+    let _w = a.i32("W")?;
+    let _r = a.i32("R")?;
+    let rows = a.rows();
+    a.done()?;
+    if sel != 0 {
+        return Err(DeviceError::new(
+            "kernel `attention_split`: the sparse selection path is not implemented on the CPU yet",
+        ));
+    }
+    if nh == 0 || nkv == 0 || !nh.is_multiple_of(nkv) {
+        return Err(DeviceError::new(format!(
+            "kernel `attention_split`: nh={nh} is not a multiple of nkv={nkv}"
+        )));
+    }
+    let cp = window(cache_pos0p, 4, "kernel `attention_split`, argument 4 (cache_pos0p)")?;
+    // SAFETY: the window is live and sized one i32.
+    let cache_pos0 = le_i32(unsafe { cp.as_slice() }, 0).max(0) as usize;
+    let pv = window(
+        part,
+        rows * nsplit * 258 * 4,
+        "kernel `attention_split`, argument 0 (part)",
+    )?;
+    let qv = window(q, rows * 256 * 4, "kernel `attention_split`, argument 1 (q)")?;
+    let kv = window(kc, nkv * ctx * 256 * 2, "kernel `attention_split`, argument 2 (kc)")?;
+    let vv = window(vtc, nkv * ctx * 256 * 2, "kernel `attention_split`, argument 3 (vtc)")?;
+    // SAFETY: every window is live and sized for the loops below.
+    let (pv, qv, kv, vv) = unsafe { (pv.as_mut_slice(), qv.as_slice(), kv.as_slice(), vv.as_slice()) };
+    const HD: usize = 256;
+    for th in 0..rows {
+        let ti = th / nh;
+        let hh = th % nh;
+        let kh = hh / (nh / nkv);
+        let nkeys = cache_pos0 + ti + 1;
+        let qrow: Vec<f32> = (0..HD).map(|d| le_f32(qv, th * HD + d) * scale).collect();
+        for split in 0..nsplit {
+            let k_end = nkeys.min((split + 1) * 256);
+            let mut wm = [f32::NEG_INFINITY; 8];
+            let mut wl = [0f32; 8];
+            let mut wacc = [[0f32; HD]; 8];
+            for wave in 0..8 {
+                let mut ps = [0f32; 32];
+                for (lane, slot) in ps.iter_mut().enumerate() {
+                    let key = split * 256 + wave * 32 + lane;
+                    if key >= k_end {
+                        continue;
+                    }
+                    let mut s = 0f32;
+                    for (d, &qd) in qrow.iter().enumerate() {
+                        let at = kh * ctx * HD + (key / 32) * HD * 32 + (d / 8) * 256 + (key % 32) * 8 + (d % 8);
+                        s += qd * h16(le_u16(kv, at));
+                    }
+                    *slot = s;
+                    if s > wm[wave] {
+                        wm[wave] = s;
+                    }
+                }
+                if wm[wave] == f32::NEG_INFINITY {
+                    continue;
+                }
+                for (lane, &s) in ps.iter().enumerate() {
+                    let key = split * 256 + wave * 32 + lane;
+                    if key >= k_end {
+                        continue;
+                    }
+                    let p = (s - wm[wave]).exp();
+                    wl[wave] += p;
+                    for (d, acc) in wacc[wave].iter_mut().enumerate() {
+                        let at = kh * ctx * HD + (key / 32) * HD * 32 + ((key % 32) / 8) * HD * 8 + d * 8 + (key % 8);
+                        *acc += p * h16(le_u16(vv, at));
+                    }
+                }
+            }
+            let mut m = f32::NEG_INFINITY;
+            for &v in wm.iter() {
+                m = m.max(v);
+            }
+            let mut l = 0f32;
+            let mut out = [0f32; HD];
+            if m != f32::NEG_INFINITY {
+                for w in 0..8 {
+                    if wm[w] == f32::NEG_INFINITY {
+                        continue;
+                    }
+                    let f = (wm[w] - m).exp();
+                    l += wl[w] * f;
+                    for (d, o) in out.iter_mut().enumerate() {
+                        *o += wacc[w][d] * f;
+                    }
+                }
+            }
+            let base = (th * nsplit + split) * (HD + 2);
+            put_f32(pv, base, m);
+            put_f32(pv, base + 1, l);
+            for (d, &v) in out.iter().enumerate() {
+                put_f32(pv, base + 2 + d, v);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `void attention_combine(float* out, const float* part, int nsplit)`.
+fn attention_combine(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let part = a.u64("part")?;
+    let nsplit = a.i32("nsplit")?.max(0) as usize;
+    let rows = a.rows();
+    a.done()?;
+    const HD: usize = 256;
+    let pv = window(
+        part,
+        rows * nsplit * (HD + 2) * 4,
+        "kernel `attention_combine`, argument 1 (part)",
+    )?;
+    let ov = window(out, rows * HD * 4, "kernel `attention_combine`, argument 0 (out)")?;
+    // SAFETY: both windows are live and sized for the loops below.
+    let (pv, ov) = unsafe { (pv.as_slice(), ov.as_mut_slice()) };
+    for th in 0..rows {
+        let base = th * nsplit * (HD + 2);
+        let mut m = f32::NEG_INFINITY;
+        for i in 0..nsplit {
+            m = m.max(le_f32(pv, base + i * (HD + 2)));
+        }
+        let (mut l, mut o) = (0f32, [0f32; HD]);
+        for i in 0..nsplit {
+            let mi = le_f32(pv, base + i * (HD + 2));
+            if mi == f32::NEG_INFINITY {
+                continue;
+            }
+            let f = (mi - m).exp();
+            l += le_f32(pv, base + i * (HD + 2) + 1) * f;
+            for (d, o) in o.iter_mut().enumerate() {
+                *o += le_f32(pv, base + i * (HD + 2) + 2 + d) * f;
+            }
+        }
+        for (d, &v) in o.iter().enumerate() {
+            put_f32(ov, th * HD + d, v / l);
+        }
+    }
+    Ok(())
+}
+
 /// The CPU kernel table: name, the argument count of the HIP signature, the implementation. The count is not
 /// documentation: a test parses `src/kernels/*.hip` and fails when it disagrees, which is the #201 class (three
 /// launches with argument lists from before a kernel changed) made impossible to repeat here.
@@ -1054,6 +1358,9 @@ const TABLE: &[(&str, usize, Impl)] = &[
     ("conv_state_save", 5, conv_state_save),
     ("deltanet_gates", 10, deltanet_gates),
     ("deltanet_scan", 11, deltanet_scan),
+    ("attn_prep", 20, attn_prep),
+    ("attention_split", 13, attention_split),
+    ("attention_combine", 3, attention_combine),
 ];
 
 /// The kernels this backend implements, with the argument count they are declared with on the GPU.
