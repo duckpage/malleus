@@ -1388,3 +1388,192 @@ fn gemv_throughput() {
         bytes / best
     );
 }
+
+/// `out = H (signs * x) / sqrt(128)` on 128-wide blocks: the rotation an MLS8 GEMV needs in a separate pass, and
+/// the first kernel of the decoded token's `lm_head` GEMV. Reference in f64, two rows so a per-row sign mix-up
+/// cannot hide.
+#[test]
+fn hadamard128_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (rows, k) = (2usize, 256usize);
+    let len = rows * k;
+    let x: Vec<f32> = (0..len).map(|i| ((i * 31 % 19) as f32 - 9.0) / 6.0).collect();
+    let signs: Vec<i8> = (0..128).map(|i| if (i * 7 + 3) % 5 == 0 { -1 } else { 1 }).collect();
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bs = DeviceBuffer::from_slice(&signs).expect("signs");
+    let bout = DeviceBuffer::zeroed(len * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    // void hadamard128(float* out, const float* x, const int8_t* signs, int K), one 128-wide block per launch block.
+    m.function("hadamard128")
+        .expect("hadamard128")
+        .launch(
+            ((len / 128) as u32, 1, 1),
+            (128, 1, 1),
+            0,
+            &Stream::null(),
+            &[(&bout).into(), (&bx).into(), (&bs).into(), Arg::I32(k as i32)],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bout.download(len).expect("download");
+    let want = rotated_f64(&x, &signs, len);
+    for i in 0..len {
+        let err = (f64::from(got[i]) - want[i]).abs();
+        assert!(
+            err < 1e-5,
+            "i {i} (row {}): got {} want {} (err {err})",
+            i / k,
+            got[i],
+            want[i]
+        );
+    }
+}
+
+/// The MLS8 GEMV: int8 codes with no offset, **one f32 scale per output row**, rotated activations, `T` rows of
+/// output. Reference in f64, including the accumulate form.
+#[test]
+fn gemv_mls8_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (t, n, k) = (2usize, 6usize, 256usize);
+    let mut codes = vec![0i8; n * k];
+    for (i, c) in codes.iter_mut().enumerate() {
+        *c = (((i * 37 + 11) % 251) as i32 - 125) as i8;
+    }
+    // Both signs, and values f32 holds exactly.
+    let sc: Vec<f32> = (0..n).map(|r| if r % 2 == 0 { 0.5 } else { -0.25 }).collect();
+    let x: Vec<f32> = (0..t * k).map(|i| ((i * 29 % 17) as f32 - 8.0) / 8.0).collect();
+    let bq = DeviceBuffer::from_slice(&codes).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bout = DeviceBuffer::zeroed(t * n * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    let kk = m.function("gemv_mls8").expect("gemv_mls8");
+    // void gemv_mls8(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N, int K, int accumulate)
+    let args = [
+        (&bout).into(),
+        (&bx).into(),
+        (&bq).into(),
+        (&bsc).into(),
+        Arg::I32(t as i32),
+        Arg::I32(n as i32),
+        Arg::I32(k as i32),
+        Arg::I32(0),
+    ];
+    kk.launch(
+        (n.div_ceil(32) as u32, t as u32, 1),
+        (256, 1, 1),
+        0,
+        &Stream::null(),
+        &args,
+    )
+    .expect("launch");
+    let want = |row: usize, col: usize| -> f64 {
+        let mut acc = 0f64;
+        for i in 0..k {
+            acc += f64::from(codes[col * k + i]) * f64::from(x[row * k + i]);
+        }
+        acc * f64::from(sc[col])
+    };
+    let got: Vec<f32> = bout.download(t * n).expect("download");
+    for row in 0..t {
+        for col in 0..n {
+            let w = want(row, col);
+            let err = (f64::from(got[row * n + col]) - w).abs();
+            assert!(
+                err < 1e-3,
+                "t {row} n {col}: got {} want {w} (err {err})",
+                got[row * n + col]
+            );
+        }
+    }
+    // accumulate adds to what is already there, scale applied to the sum as the GPU does.
+    let args = [
+        (&bout).into(),
+        (&bx).into(),
+        (&bq).into(),
+        (&bsc).into(),
+        Arg::I32(t as i32),
+        Arg::I32(n as i32),
+        Arg::I32(k as i32),
+        Arg::I32(1),
+    ];
+    kk.launch(
+        (n.div_ceil(32) as u32, t as u32, 1),
+        (256, 1, 1),
+        0,
+        &Stream::null(),
+        &args,
+    )
+    .expect("launch");
+    let twice: Vec<f32> = bout.download(t * n).expect("download");
+    for i in 0..t * n {
+        let err = (f64::from(twice[i]) - 2.0 * f64::from(got[i])).abs();
+        assert!(
+            err < 1e-3,
+            "accumulate at {i}: got {} want {}",
+            twice[i],
+            2.0 * f64::from(got[i])
+        );
+    }
+}
+
+/// The MTP head's input: `[RMSNorm(e) * (1 + we), RMSNorm(h) * (1 + wh)]` per row, we/wh in bf16 holding `w - 1`.
+#[test]
+fn mtp_cat_matches_the_definition() {
+    cpu();
+    let _g = only();
+    let (rows, n) = (3usize, 256usize);
+    let e: Vec<f32> = (0..rows * n).map(|i| ((i * 13 % 23) as f32 - 11.0) / 5.0).collect();
+    let h: Vec<f32> = (0..rows * n).map(|i| ((i * 7 % 29) as f32 - 14.0) / 9.0).collect();
+    // bf16 bit patterns: 0.5, 0.0, -0.25 for we; 0.0, 1.0, 0.5 for wh.
+    let we: Vec<u16> = (0..n).map(|i| [0x3f00u16, 0x0000, 0xbe80][i % 3]).collect();
+    let wh: Vec<u16> = (0..n).map(|i| [0x0000u16, 0x3f80, 0x3f00][i % 3]).collect();
+    let eps = 1e-6f32;
+    let be = DeviceBuffer::from_slice(&e).expect("e");
+    let bh = DeviceBuffer::from_slice(&h).expect("h");
+    let bwe = DeviceBuffer::from_slice(&we).expect("we");
+    let bwh = DeviceBuffer::from_slice(&wh).expect("wh");
+    let bout = DeviceBuffer::zeroed(rows * 2 * n * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    // void mtp_cat(float* out, const float* e, const float* h, const bf16_t* we, const bf16_t* wh, int n, float eps)
+    m.function("mtp_cat")
+        .expect("mtp_cat")
+        .launch(
+            (rows as u32, 1, 1),
+            (256, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bout).into(),
+                (&be).into(),
+                (&bh).into(),
+                (&bwe).into(),
+                (&bwh).into(),
+                Arg::I32(n as i32),
+                Arg::F32(eps),
+            ],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bout.download(rows * 2 * n).expect("download");
+    let bf = |bits: u16| f32::from_bits(u32::from(bits) << 16);
+    let check = |src: &[f32], w: &[u16], base: usize, off: usize, what: &str| {
+        for r in 0..rows {
+            let ss: f64 = (0..n).map(|d| f64::from(src[r * n + d]).powi(2)).sum();
+            let inv = 1.0 / (ss / n as f64 + f64::from(eps)).sqrt();
+            for d in 0..n {
+                let want = f64::from(src[r * n + d]) * inv * (f64::from(bf(w[d])) + 1.0);
+                let i = r * 2 * n + off + d;
+                let err = (f64::from(got[i]) - want).abs();
+                assert!(
+                    err < 1e-5,
+                    "{what} row {r} d {d}: got {} want {want} (err {err})",
+                    got[i]
+                );
+            }
+        }
+        assert_eq!(base, 0, "the first half is the embedding half");
+    };
+    check(&e, &we, 0, 0, "e");
+    check(&h, &wh, 0, n, "h");
+}
