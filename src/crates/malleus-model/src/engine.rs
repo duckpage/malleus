@@ -3314,7 +3314,7 @@ impl Model {
             if dump.is_some() {
                 // The residual with the mixer added and the FFN not yet: the delta to the dump at the end of the
                 // layer is the FFN output, which is what the reference's `moe` has to match.
-                dump_buf(&format!("L{:02}_preffn_t{}", ai + di - 1, t), res, t * c.hidden)?;
+                dump_buf(&format!("L{layer_index:02}_preffn_t{t}"), res, t * c.hidden)?;
                 dump_buf(&format!("X{layer_index:02}_mo_t{t}"), res, t * c.hidden)?;
             }
             if let (Some(hcw), Some(hs)) = (&layer.hc, &sc.hc) {
@@ -3335,7 +3335,7 @@ impl Model {
                     st.synchronize()?;
                     let v: Vec<f32> = hs.hc.download(t * c.stream_dim())?;
                     let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
-                    std::fs::write(std::path::Path::new(dir).join(format!("L{}.f32", ai + di - 1)), bytes)?;
+                    std::fs::write(std::path::Path::new(dir).join(format!("L{layer_index}.f32")), bytes)?;
                 }
                 continue;
             }
@@ -3362,7 +3362,7 @@ impl Model {
                 let v: Vec<f32> = sc.x.download(t * c.hidden)?;
                 let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                 std::fs::write(
-                    std::path::Path::new(dir).join(format!("L{:02}_t{}.f32", ai + di - 1, t)),
+                    std::path::Path::new(dir).join(format!("L{layer_index:02}_t{t}.f32")),
                     bytes,
                 )?;
             }
