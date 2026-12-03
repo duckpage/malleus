@@ -1577,3 +1577,91 @@ fn mtp_cat_matches_the_definition() {
     check(&e, &we, 0, 0, "e");
     check(&h, &wh, 0, n, "h");
 }
+
+/// The launches the reference family's decode really makes alias their own buffers: `silu_mul` writes over its
+/// `gate` (`Engine::gemm` with `Act::SiluMul`), and the merged GEMV is called with the same scratch buffer for
+/// `o1`, `o2` and `o3` (`qwen35.rs:760`, where the bounds leave those three segments empty). Element-wise, the two
+/// are well defined on the CPU; a kernel that wrote a whole row before reading it would not be, and the GPU's
+/// semantics (read the inputs of the block, then write) are what these pin.
+#[test]
+fn kernels_accept_the_same_buffer_as_input_and_output() {
+    cpu();
+    let _g = only();
+    let n = 256usize;
+
+    // silu_mul(out, gate, up, n) with out == gate.
+    let gate: Vec<f32> = (0..n).map(|i| ((i * 17 % 23) as f32 - 11.0) / 4.0).collect();
+    let up: Vec<f32> = (0..n).map(|i| ((i * 5 % 19) as f32 - 9.0) / 6.0).collect();
+    let b = DeviceBuffer::from_slice(&gate).expect("gate/out");
+    let bu = DeviceBuffer::from_slice(&up).expect("up");
+    let m = Module::load(&[]).expect("module");
+    m.function("silu_mul")
+        .expect("silu_mul")
+        .launch(
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &Stream::null(),
+            &[(&b).into(), (&b).into(), (&bu).into(), Arg::I32(n as i32)],
+        )
+        .expect("launch");
+    let got: Vec<f32> = b.download(n).expect("download");
+    for i in 0..n {
+        let g = f64::from(gate[i]);
+        let want = (g / (1.0 + (-g).exp())) * f64::from(up[i]);
+        let err = (f64::from(got[i]) - want).abs();
+        assert!(err < 1e-5, "i {i}: got {} want {want}", got[i]);
+    }
+
+    // gemv_mls4_m1 with the same buffer for o1, o2 and o3 and all three segments empty: the rows all land in `out`.
+    let (rows, k) = (6usize, 128usize);
+    let (codes, sc, x, signs) = mls4_fixture(rows, k);
+    let bq = DeviceBuffer::from_slice(&codes).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&x).expect("x");
+    let bs = DeviceBuffer::from_slice(&signs).expect("signs");
+    let bout = DeviceBuffer::zeroed(rows * 4).expect("out");
+    let bshared = DeviceBuffer::zeroed(4).expect("o1/o2/o3");
+    m.function("gemv_mls4_m1")
+        .expect("gemv_mls4_m1")
+        .launch(
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bout).into(),
+                (&bshared).into(),
+                (&bshared).into(),
+                (&bshared).into(),
+                Arg::I32(rows as i32),
+                Arg::I32(rows as i32),
+                Arg::I32(rows as i32),
+                (&bx).into(),
+                (&bq).into(),
+                (&bsc).into(),
+                Arg::I32(1),
+                Arg::I32(rows as i32),
+                Arg::I32(k as i32),
+                (&bs).into(),
+            ],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bout.download(rows).expect("download");
+    let rot = rotated_f64(&x, &signs, k);
+    for row in 0..rows {
+        let mut want = 0f64;
+        for i in 0..k {
+            let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
+            let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
+            want += f64::from(code as i32 - 8) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
+        }
+        let err = (f64::from(got[row]) - want).abs();
+        assert!(err < 1e-3, "row {row}: got {} want {want}", got[row]);
+    }
+    assert_eq!(
+        bshared.download::<f32>(1).expect("download"),
+        vec![0.0],
+        "an empty segment writes nothing into the shared buffer"
+    );
+}
