@@ -394,6 +394,55 @@ fn gemv_mls4(a: &mut Args) -> Result<()> {
     Ok(())
 }
 
+/// `void gemv_mls8(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N, int K,
+/// int accumulate)`
+///
+/// `out[t, n] = sc[n] * sum_k code(n, k) * xr[t, k]` over `K`: int8 codes with no offset, **one f32 scale per output
+/// row**, and `xr` already rotated by `hadamard128` (this GEMV has no fused rotation). It is the `lm_head` GEMV of a
+/// decoded token and the PLE projections of a verify, so it takes `T` activations; the caller reads `T = 1` today.
+fn gemv_mls8(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let xr = a.u64("xr")?;
+    let q = a.u64("q")?;
+    let sc = a.u64("sc")?;
+    let t = a.i32("T")?.max(0) as usize;
+    let n = a.i32("N")?.max(0) as usize;
+    let k = a.i32("K")?.max(0) as usize;
+    let accumulate = a.i32("accumulate")?;
+    a.done()?;
+    if t == 0 || n == 0 || k == 0 {
+        return Ok(());
+    }
+    let xw = window_f32(xr, t * k, "kernel `gemv_mls8`, argument 1 (xr)")?;
+    let qw = window(q, n * k, "kernel `gemv_mls8`, argument 2 (q)")?;
+    let sw = window_f32(sc, n, "kernel `gemv_mls8`, argument 3 (sc)")?;
+    let yw = window_f32(out, t * n, "kernel `gemv_mls8`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loop below, and 4/2-byte aligned as checked by `window_f32`.
+    let (xs, qs, ss) = unsafe {
+        (
+            std::slice::from_raw_parts(xw.addr() as *const f32, t * k),
+            qw.as_slice(),
+            std::slice::from_raw_parts(sw.addr() as *const f32, n),
+        )
+    };
+    // SAFETY: the output window is live, aligned and sized `t * n` floats, and no other reference to it is alive.
+    let ys = unsafe { std::slice::from_raw_parts_mut(yw.addr() as *mut f32, t * n) };
+    pool().install(|| {
+        ys.par_iter_mut().enumerate().for_each(|(i, o)| {
+            let (row, col) = (i / n, i % n);
+            let x = &xs[row * k..row * k + k];
+            let code = &qs[col * k..col * k + k];
+            let mut acc = 0f32;
+            for j in 0..k {
+                acc += f32::from(code[j] as i8) * x[j];
+            }
+            let v = acc * ss[col];
+            *o = if accumulate != 0 { *o + v } else { v };
+        });
+    });
+    Ok(())
+}
+
 /// One row of the decode GEMV: `sum_k (code - 8) * scale(k/128) * x[k]`.
 ///
 /// The scale is hoisted out of the inner loop (it changes once every 128 weights). On aarch64 the inner loop is
@@ -598,6 +647,42 @@ fn rotated_x(a: &Args, xr: u64, signs: u64, k: usize) -> Result<Vec<f32>> {
     Ok(hadamard(xs, ss, k)?.into_iter().map(f16_round).collect())
 }
 
+/// `void hadamard128(float* out, const float* x, const int8_t* signs, int K)`: the randomized Hadamard on
+/// 128-wide blocks, `out = H (signs * x) / sqrt(128)`, one block of the flattened `T x K` input per launch block.
+///
+/// This is the rotation of every GEMV that does not fold it into its own staging: the MLS4 decode GEMVs rotate
+/// internally, the MLS8 one cannot, and `lm_head` is always MLS8 (`convert::classify`), so this kernel sits on the
+/// path of every decoded token's last GEMV.
+fn hadamard128(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let x = a.u64("x")?;
+    let signs = a.u64("signs")?;
+    let k = a.i32("K")?;
+    let blocks = a.rows();
+    a.done()?;
+    let k = k.max(0) as usize;
+    if !k.is_multiple_of(128) {
+        return Err(DeviceError::new(format!(
+            "kernel `hadamard128`: K={k} is not a multiple of 128, and the rotation is defined on 128-wide blocks"
+        )));
+    }
+    // The GPU indexes the signs by `(base % K + i) % 128`, where `base` is a multiple of 128: the launch covers
+    // `T * K` values with `K` a multiple of 128, so the sign index is `i` on every block of every row.
+    let len = blocks * 128;
+    let xv = window(x, len * 4, "kernel `hadamard128`, argument 1 (x)")?;
+    let sv = window(signs, 128, "kernel `hadamard128`, argument 2 (signs)")?;
+    let ov = window(out, len * 4, "kernel `hadamard128`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the call below; `hadamard` reads them as bytes.
+    let (xs, ss) = unsafe { (xv.as_slice(), sv.as_slice()) };
+    let rot = hadamard(xs, ss, len)?;
+    // SAFETY: the output window is live and sized `len` floats; nothing else refers to it here.
+    let ov = unsafe { ov.as_mut_slice() };
+    for (i, v) in rot.iter().enumerate() {
+        put_f32(ov, i, *v);
+    }
+    Ok(())
+}
+
 /// `void embed_bf16(float* out, const bf16_t* table, const int* ids, int H)`: one row per block.
 fn embed_bf16(a: &mut Args) -> Result<()> {
     let out = a.u64("out")?;
@@ -650,6 +735,58 @@ fn rmsnorm(a: &mut Args) -> Result<()> {
             let y = le_f32(xv, r * n + d) * inv * (bf16_val(le_u16(wv, d)) + one);
             put_f32(ov, r * n + d, y);
         }
+    }
+    Ok(())
+}
+
+/// `void mtp_cat(float* out, const float* e, const float* h, const bf16_t* we, const bf16_t* wh, int n, float eps)`
+///
+/// The MTP head's input, one row per block: `out[r] = [RMSNorm(e[r]) * (1 + we), RMSNorm(h[r]) * (1 + wh)]`, each
+/// norm over `n` values, with the two bf16 weight vectors holding `w - 1`.
+fn mtp_cat(a: &mut Args) -> Result<()> {
+    let out = a.u64("out")?;
+    let e = a.u64("e")?;
+    let h = a.u64("h")?;
+    let we = a.u64("we")?;
+    let wh = a.u64("wh")?;
+    let n = a.i32("n")?.max(0) as usize;
+    let eps = a.f32("eps")?;
+    let rows = a.rows();
+    a.done()?;
+    if rows == 0 || n == 0 {
+        return Ok(());
+    }
+    let ew = window(e, rows * n * 4, "kernel `mtp_cat`, argument 1 (e)")?;
+    let hw = window(h, rows * n * 4, "kernel `mtp_cat`, argument 2 (h)")?;
+    let wew = window(we, n * 2, "kernel `mtp_cat`, argument 3 (we)")?;
+    let whw = window(wh, n * 2, "kernel `mtp_cat`, argument 4 (wh)")?;
+    let ov = window(out, rows * 2 * n * 4, "kernel `mtp_cat`, argument 0 (out)")?;
+    // SAFETY: every window is live and sized for the loops below; the buffers are 64-byte aligned.
+    let (es, hs, wes, whs) = unsafe {
+        (
+            std::slice::from_raw_parts(ew.addr() as *const f32, rows * n),
+            std::slice::from_raw_parts(hw.addr() as *const f32, rows * n),
+            wew.as_slice(),
+            whw.as_slice(),
+        )
+    };
+    // SAFETY: the output window is live, aligned and sized `rows * 2 * n` floats; no other reference is alive.
+    let os = unsafe { std::slice::from_raw_parts_mut(ov.addr() as *mut f32, rows * 2 * n) };
+    // One half of the row: the RMSNorm the `rmsnorm` kernel computes, then scaled by `1 + w` (bf16, stored as w - 1).
+    let half = |src: &[f32], w: &[u8], dst: &mut [f32]| {
+        let mut ss = 0f64;
+        for v in src {
+            ss += f64::from(*v) * f64::from(*v);
+        }
+        let inv = (1.0 / (ss / n as f64 + f64::from(eps)).sqrt()) as f32;
+        for i in 0..n {
+            dst[i] = src[i] * inv * (bf16_val(le_u16(w, i)) + 1.0);
+        }
+    };
+    for r in 0..rows {
+        let (head, tail) = os[r * 2 * n..(r + 1) * 2 * n].split_at_mut(n);
+        half(&es[r * n..(r + 1) * n], wes, head);
+        half(&hs[r * n..(r + 1) * n], whs, tail);
     }
     Ok(())
 }
@@ -1453,7 +1590,10 @@ const TABLE: &[(&str, usize, Impl)] = &[
     ("bw_copy", 3, bw_copy),
     ("embed_bf16", 4, embed_bf16),
     ("rmsnorm", 6, rmsnorm),
+    ("mtp_cat", 7, mtp_cat),
+    ("hadamard128", 4, hadamard128),
     ("gemv_mls4", 8, gemv_mls4),
+    ("gemv_mls8", 8, gemv_mls8),
     ("gemv_mls4_l1", 9, gemv_mls4_l1),
     ("gemv_mls4_r1", 9, gemv_mls4_r1),
     ("gemv_mls4_m1", 14, gemv_mls4_m1),
