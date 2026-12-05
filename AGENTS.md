@@ -51,7 +51,7 @@ an issue without a label is an issue nobody filters for.
 | `serving` | scheduling, batching, sessions |
 | `memory` | the memory plan, device and host budgets, expert cache |
 | `chore` | maintenance, housekeeping, the build |
-| `documentation` | the README, MODELS.md, AGENTS.md |
+| `documentation` | the README, `docs/`, AGENTS.md |
 
 How it ends, only when it is over:
 
@@ -84,12 +84,13 @@ work that is open to someone outside the project.
 ```
 src/crates/      the Rust crates (engine host, API, scheduler, convert, ...)
 src/kernels/     the HIP kernels (.hip)
+docs/            the documentation: architecture, serving, environment, benchmarks, quality
+docs/models/     one page per model (`.md` published, `.draft.md` not), plus README.md as the index
 scripts/         build and run in the container (dev.sh), golden, calibration
 bench/           benchmark tools and scripts
 deploy/          example quadlet/unit files for deployment
 Cargo.toml       Rust workspace (at the root)
-README.md        quick start
-MODELS.md        the models carried and their measured performance
+README.md        landing page and quick start
 AGENTS.md        this file
 THIRD-PARTY-NOTICES.md  what we redistribute and what we consulted (licenses)
 LICENSE          Apache License 2.0
@@ -102,22 +103,36 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 
 ## Documentation
 
-- **English, everywhere.** Code, comments, commit messages, issues, pull requests and the four files
-  below.
-- Keep the `.md` files in the repo to the ones that ship with the code: `README.md` (quick start),
-  `MODELS.md` (the models we carry and the numbers measured on them), `CONTRIBUTING.md` and this
-  file. `MODELS.md` changes together with the code that produces its numbers: it is what every
-  performance claim in the README points at. `LICENSE`-style files (`LICENSE`, `NOTICE`,
-  `THIRD-PARTY-NOTICES.md`, `TRADEMARKS.md`, `DCO`) are not documentation: they stay in the repo by
-  nature. Anything else does not go in the repo.
+- **English, everywhere.** Code, comments, commit messages, issues, pull requests and these docs.
+- **The README is the landing page and the quick start**: the pitch, the five newest models, the quick
+  start, the status and the links. Anything that needs a table of numbers or a reference list lives in
+  `docs/`.
+- **`docs/` holds the rest, one page per topic**: `architecture.md`, `serving.md`, `environment.md`,
+  `benchmarks.md`, `quality.md`, and `models/` with one page per model plus `models/README.md` as the
+  index. A model page carries its files (name, size, prefill copies), the numbers with the date and the
+  machine, and the open items with their issue numbers; the index only links and says what each file
+  costs.
+- **One page per model, and the extension says whether it is published.** A model whose weights are
+  officially on Hugging Face gets `docs/models/<model>.md`; a model that is not gets
+  `docs/models/<model>.draft.md`, listed under "In development" in the index. A draft page says what is
+  missing (kernels, a measurement, a publication), and nothing in it is a download promise. A variant
+  documented inside a page (a GPTQ build, an MLS2 file) says on the page whether it is published.
+- **Clear but concise.** A page a reader can finish: tables over prose, no duplicated numbers, no two
+  versions of the same measurement. If a number is stale, fix it or delete it. Every published number
+  names the file, the engine version, the flags and the machine.
+- `AGENTS.md`, `CONTRIBUTING.md` and the license-style files (`LICENSE`, `NOTICE`,
+  `THIRD-PARTY-NOTICES.md`, `TRADEMARKS.md`, `DCO`) stay at the root by nature. No other `.md`
+  goes in the repo: what is not the current state is an issue, not a file.
 - Engineering notes, plans, ADRs and reverse-engineering write-ups are **not** kept here. What must
   not be lost — a measurement, a decision, a failure — goes into the **issue** that motivated it,
-  with the version, the machine and the numbers.
+  with the version, the machine and the numbers. The docs keep the current state; the history lives in
+  the issues.
 - Numbers published under the name are reproducible numbers: version, model file, prompt set, flags
-  and machine (see `MODELS.md` for the shape of it).
+  and machine. The method and the machine table are in `docs/benchmarks.md`, the gates in
+  `docs/quality.md`.
 - The README's opening names the **five newest models that run on the GPU**, newest first. A pull
-  request that adds a model to `MODELS.md` updates that line in the same change; a model that runs only
-  as an experiment (on the CPU, or without its kernels) is not named there.
+  request that adds a model to `docs/models/README.md` updates that line in the same change; a model
+  that runs only as an experiment (on the CPU, or without its kernels) is not named there.
 
 ## Build
 

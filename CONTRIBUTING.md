@@ -31,7 +31,8 @@ The workflow — **issue → branch → verify → PR**, with commits **without 
 - Sources live in `src/crates/` (Rust) and `src/kernels/` (HIP). See [AGENTS.md](AGENTS.md) for the layout.
 - **English, everywhere**: code, comments, commit messages, issues, pull requests, documentation.
 - Engineering notes (architecture, plans, ADRs) are not kept in this repo. To add a model: `malleus convert` it,
-  measure it, add it to [MODELS.md](MODELS.md) with the numbers (version, machine, what produced them).
+  measure it, and add a page under [docs/models/](docs/models/README.md) with the numbers (version, machine,
+  what produced them); a file that is not published on Hugging Face gets a `.draft.md` page.
 
 ## License of the contributions
 

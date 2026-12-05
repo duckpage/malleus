@@ -72,14 +72,14 @@ License 2.0) and the vLLM authors (Apache License 2.0).
 
 ## Programs used for measurement, not distributed
 
-`llama.cpp` (MIT) is the baseline in `MODELS.md`: it is run as an external program from its own container image
+`llama.cpp` (MIT) is the baseline in `docs/models/`: it is run as an external program from its own container image
 (`bench/baseline-llamacpp.sh`), with its own defaults, and none of its code enters this repository.
 `transformers` and `torch` (Apache-2.0, BSD-3-Clause) likewise run only in the offline `golden` image, to produce
 the reference logits.
 
 ## Model weights
 
-Weights are not part of this repository and keep the license of their original model. `MODELS.md` says which
+Weights are not part of this repository and keep the license of their original model. `docs/models/` says which
 checkpoint each file was converted from; the conversion changes the storage format, not the terms.
 
 ## License of Malleus itself
