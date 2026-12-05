@@ -1,5 +1,8 @@
 # Inkling-2-Mini
 
+**Hardware:** gfx1150 and gfx1151.
+**Quantization:** MLS4 with the attention projections at MLS8 (`--int8-attn out`).
+
 A **looped** transformer: 24 physical layers of which the middle 12 (`6..18`) run three passes, so a token costs 48
 layer visits. 128 experts / 8 active, a sliding window of 1024, relative-position bias over the last 1024 positions,
 an 8-bit head over a 201 024-token vocabulary. Text and images, native window 256K, 15.43 GB of MLS4 file with the

@@ -1,5 +1,8 @@
 # Qwen3.8-Flash-Next
 
+**Hardware:** gfx1151.
+**Quantization:** MLS4 with MLS8 dense prefill copies; an MLS2 file (routed gate/up at 2 bits) is opt-in and not published.
+
 The production model since 2026-11-28, served at **`MALLEUS_CTX=524288`**. Text only. 124.6 GB of file: 73.5 GB of
 weights on the device and a 49 GiB n-gram table read by row from the file, never warmed (it would evict itself out
 of the 8 GiB reserved for it).

@@ -1,5 +1,8 @@
 # Hy4-flash
 
+**Hardware:** gfx1151.
+**Quantization:** MLS4 (GPTQ on 542/611 tensors) plus an MLS8 copy of the dense linears for prefill.
+
 A 220B / 12B-active sparse model: 42 gated-MLA layers (12 indexed, 30 sliding with 64 heads), a latent MoE (512
 experts, 16 active, latent 512), four hashed Engram memories whose 32 GB table is read by row from the file, and a
 DFly2 draft. Text and images, native window **1 048 576**.

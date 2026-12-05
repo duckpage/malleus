@@ -1,5 +1,8 @@
 # Ornith-1.5-122B
 
+**Hardware:** gfx1150 and gfx1151, with the routed experts on NVMe (`MALLEUS_EXPERT_CACHE`).
+**Quantization:** MLS4 RTN.
+
 A 122B MoE, text and images, native window 262 144, 66.8 GB of MLS4 file. It does **not** fit resident next to
 the rest of the host (issue #14), so it is served with the routed experts on NVMe:
 

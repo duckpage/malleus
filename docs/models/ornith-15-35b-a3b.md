@@ -1,5 +1,8 @@
 # Ornith-1.5-35B-A3B
 
+**Hardware:** gfx1150 and gfx1151.
+**Quantization:** MLS4 RTN; the MTP head is in the file, the DFlash draft is separate.
+
 The model the project exists for: **the prefill of a long prompt on one APU**. A 35B-A3B hybrid MoE (40 layers, full
 attention every 4th, 256 experts / 8 active, native window 262 144), 20.3 GB of MLS4 weights against the 20.21 GiB
 `Q4_K_M` GGUF of the same checkpoint, text and images. The MTP head lives in the file; a separate 0.2 GB DFlash

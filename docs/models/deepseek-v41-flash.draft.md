@@ -1,5 +1,8 @@
 # DeepSeek-V4.1-flash
 
+**Hardware:** a host CPU with 128 GB; no GPU kernels yet.
+**Quantization:** MLS2 backbone (2 bits) and Engram tables at 4 bits a row (`RowI4`).
+
 A 510 GB checkpoint (the 2.00 bpw build) carried in two files: **162.5 GB** of backbone at 2 bits (MLS2) and
 **99.8 GB** of Engram tables at 4 bits a row (`RowI4`). Text. It **serves** (`malleus serve`, #121) but it is not a
 production model: nothing of it runs on the GPU yet (#83, point 4). The graph is written once, in f32, on the host,

@@ -1,5 +1,8 @@
 # Qwen3.8-27B
 
+**Hardware:** gfx1150 and gfx1151.
+**Quantization:** MLS4 RTN.
+
 A dense 27B model, text and images, 17.6 GB of MLS4 file. It is the reference model for the quality gates
 (`golden/qwen38-27b`): its blobs are the ones every change is compared against.
 

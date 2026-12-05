@@ -1,5 +1,8 @@
 # Ling-3.0-flash (draft)
 
+**Hardware:** gfx1150 and gfx1151 (not measured).
+**Quantization:** MLS4, with the routed expert gate/up at MLS3 from layer 2 to 34 (configuration B); no MLS8 prefill copy.
+
 The `bailing_hybrid` / `BailingMoeV3` graph: **KDA (Kimi Delta Attention) + MLA** mixers, 42 layers, hidden 2560,
 32 heads, 8 of 512 experts per token (8 groups, top-4, sigmoid routing), a 4-wide short convolution on the KDA path,
 one MTP layer, vocabulary 157 184. MLA runs every `layer_group_size` (6) plus the final partial group, KDA

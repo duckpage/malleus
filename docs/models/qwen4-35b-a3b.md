@@ -1,5 +1,8 @@
 # Qwen4-35B-A3B
 
+**Hardware:** gfx1150 and gfx1151 (the gates need `MALLEUS_MOE_W4A4=0` on gfx1151; 1M measured on gfx1151).
+**Quantization:** MLS4 RTN, with a GPTQ build on 330/352 tensors (not published yet); the hyper-connection mixers are MLS8.
+
 The newest GPU model and the first `qwen4_moe` checkpoint Malleus carries. It is the Qwen3.8-Flash-Next graph at a
 different size: 40 layers `[lin, lin, lin, full] × 10`, hidden 2048, 256 routed experts top-8 (inter 512) plus a
 shared expert, hyper-connections of 4 streams at rank 256, one PLE layer, the QSA indexer and one MTP layer. Text
