@@ -257,6 +257,8 @@ __device__ __forceinline__ void gemv4_one(float* out, const float* xr, const uin
     uint2 sg[NI];
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
+        // A row shorter than the buffer has no item i > 0 (K <= 2048): skip it rather than load and rotate a copy.
+        if (i > 0 && 8 * 256 * i >= K) break;
         const int w = threadIdx.x + 256 * i;
         const q_f4* xp = (const q_f4*)(x + min(8 * w, K - 8));
         lo[i] = xp[0];
@@ -282,6 +284,7 @@ __device__ __forceinline__ void gemv4_one(float* out, const float* xr, const uin
     }
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
+        if (i > 0 && 8 * 256 * i >= K) break;
         const int w = threadIdx.x + 256 * i;
         const q_u4 u = pack_input(lo[i], hi[i], w, rs != nullptr, sg[i]);
         if (8 * w < K) xs[w] = u;
@@ -338,13 +341,14 @@ __device__ __forceinline__ void gemv4_one(float* out, const float* xr, const uin
     }
 }
 
-template <int TT, int R, bool EXT = false>
+// ONE: one-token rows take gemv4_one; false keeps the chunked loop (measured per caller).
+template <int TT, int R, bool EXT = false, bool ONE = true>
 __device__ __forceinline__ void gemv4_hl(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N,
                                          int K, int accumulate, float* o1 = nullptr, float* o2 = nullptr,
                                          float* o3 = nullptr, int b1 = 0, int b2 = 0, int b3 = 0,
                                          const int8_t* rs = nullptr, const int* xrow = nullptr,
                                          const int* orow = nullptr, q_u4* xs_ext = nullptr) {
-    if constexpr (TT == 1 && !EXT) {
+    if constexpr (TT == 1 && !EXT && ONE) {
         if (K <= GEMV1_KMAX) {
             gemv4_one<R>(out, xr, q, sc, T, N, K, accumulate, o1, o2, o3, b1, b2, b3, rs, xrow, orow);
             return;
@@ -726,7 +730,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_gate_up(float* out, const 
                                                               const int8_t* rs) {
     const int p = blockIdx.y;
     const size_t e = ids[p];
-    gemv4_hl<1, 4>(out + (size_t)p * N, xr + (size_t)(p / slots) * K, q + e * N * (K / 2), sc + e * N * (K / 128), 1, N,
+    gemv4_hl<1, 4, false, false>(out + (size_t)p * N, xr + (size_t)(p / slots) * K, q + e * N * (K / 2), sc + e * N * (K / 128), 1, N,
                    K, 0, nullptr, nullptr, nullptr, 0, 0, 0, rs);
 }
 
