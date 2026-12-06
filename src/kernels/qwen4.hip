@@ -1462,3 +1462,245 @@ extern "C" __global__ void __launch_bounds__(256) hc_up_fused(float* mixed, floa
         if (lane == 0) mixed[(size_t)a * H + j] = m / (float)C;
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// The same mix with MLS4 mixers (decode, verify; T <= 6, C <= 4, H = 1024 CH, RP <= 512, RP % 128 == 0):
+// hc_down4 -> hc_gate_dec -> hc_up4. MLS4 rows: element e of a 32-bit word is its nibble e (int4), one half scale per
+// 128 elements, the input in the rotated basis. Every row is computed the same way for any T, so a verify row is
+// the serial step bit for bit.
+
+typedef _Float16 hc4_h2 __attribute__((ext_vector_type(2)));
+
+// Block barrier for an LDS hand-off only: __syncthreads() would also wait for the weight loads still in flight.
+__device__ __forceinline__ void hc4_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
+// LDS rows of the mixer kernels carry a 16-byte gap every 32 elements: lanes reading 32 elements apart would
+// otherwise all hit the same banks.
+__device__ __forceinline__ int hc4_pad_h(int k) { return k + (k / 32) * 8; }  // fp16
+__device__ __forceinline__ int hc4_pad_f(int k) { return k + (k / 32) * 4; }  // fp32
+
+// Only the first R + C rows of mix_down feed the gate (a = silu for j < R, inj for R <= j < R + C); the rest pad RP
+// to a multiple of 128 and are neither read nor written.
+// Stream s = blockIdx.y of the split-K down: the block issues its weight loads first (one row per warp, the stream's
+// slice of it: CH 16-byte words per lane), then each thread reads its CH x 4 stream values once (the 4 elements of
+// lane `lane` in the 128-chunks wave, wave + 8, ...), so the RMSNorm (1 + w) and the rotation into LDS (fp16) reuse
+// them; then part[s, t, r]. INJ adds o * inj to the stream. Blocks with blockIdx.x == 0 write 1 / rms to inv [T, C].
+// Grid (RP / 8, C). No load sits under a branch: a load whose use is conditional makes the wave wait for it.
+template <int CH, bool INJ>
+__device__ __forceinline__ void hc_down4_body(float* part, float* inv, const float* x, const float* o, const float* inj,
+                                              const bf16_t* w, const uint8_t* q, const _Float16* sc,
+                                              const int8_t* signs, int T, int R, int RP, int C, int H, float eps) {
+    // H <= 1024 CH, a multiple of 128: a lane's last chunk, and a wave's last 128-chunk, can fall past H. Their loads
+    // go to clamped addresses and their values are dropped by a select, never by a branch around the load.
+    const int HP = H + H / 4, NC = H / 128;
+    extern __shared__ __attribute__((aligned(16))) _Float16 xh4[];  // [T][HP], T * HP * 2 bytes at launch
+    __shared__ float red[8];
+    const int s = blockIdx.y, tid = threadIdx.x, wave = tid / 32, lane = tid % 32, K = C * H, G = K / 128;
+    const int RU = R + C, r = min((int)blockIdx.x * 8 + wave, RU - 1);
+    uint4 qv[CH];
+    _Float16 qs[CH];
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+        const int k = s * H + min(c * 1024 + lane * 32, H - 32);
+        qv[c] = *(const uint4*)(q + (size_t)r * (K / 2) + k / 2);
+        qs[c] = sc[(size_t)r * G + k / 128];
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    const char4 sg = *(const char4*)(signs + 4 * lane);
+    float4 wv[CH];
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+        const uint2 wb = *(const uint2*)(w + s * H + min(wave + 8 * c, NC - 1) * 128 + 4 * lane);
+        wv[c] = make_float4(__uint_as_float(wb.x << 16) + 1.f, __uint_as_float(wb.x & 0xffff0000u) + 1.f,
+                            __uint_as_float(wb.y << 16) + 1.f, __uint_as_float(wb.y & 0xffff0000u) + 1.f);
+    }
+    for (int a = 0; a < T; ++a) {
+        const float* xr = x + (size_t)a * K + (size_t)s * H;
+        float4 v[CH];
+#pragma unroll
+        for (int c = 0; c < CH; ++c) v[c] = *(const float4*)(xr + min(wave + 8 * c, NC - 1) * 128 + 4 * lane);
+        if constexpr (INJ) {
+            const float g = inj[a * C + s];
+#pragma unroll
+            for (int c = 0; c < CH; ++c) {
+                const float4 ov = *(const float4*)(o + (size_t)a * H + min(wave + 8 * c, NC - 1) * 128 + 4 * lane);
+                v[c].x += ov.x * g, v[c].y += ov.y * g, v[c].z += ov.z * g, v[c].w += ov.w * g;
+            }
+        }
+        float ss = 0.f;
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            const float q2 = v[c].x * v[c].x + v[c].y * v[c].y + v[c].z * v[c].z + v[c].w * v[c].w;
+            ss += wave + 8 * c < NC ? q2 : 0.f;
+        }
+        ss = warp_sum(ss);
+        if (lane == 0) red[wave] = ss;
+        hc4_lds_barrier();
+        float tot = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) tot += red[i];
+        const float iv = rsqrtf(tot / H + eps);
+        if (blockIdx.x == 0 && tid == 0) inv[a * C + s] = iv;
+#pragma unroll
+        for (int c = 0; c < CH; ++c) {
+            if (wave + 8 * c >= NC) break;  // uniform across the wave: no load inside
+            float e[4] = {v[c].x * iv * wv[c].x * sg.x, v[c].y * iv * wv[c].y * sg.y, v[c].z * iv * wv[c].z * sg.z,
+                          v[c].w * iv * wv[c].w * sg.w};
+            wave_fwht(e, lane);
+            const int k0 = (wave + 8 * c) * 128 + 4 * lane;
+#pragma unroll
+            for (int jj = 0; jj < 4; ++jj) xh4[a * HP + hc4_pad_h(k0 + jj)] = (_Float16)e[jj];
+        }
+        hc4_lds_barrier();
+    }
+    if ((int)blockIdx.x * 8 + wave >= RU) return;
+    const hc4_h2 bias = {(_Float16)1032.f, (_Float16)1032.f};
+    float acc[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int c = 0; c < CH; ++c) {
+        const int kl = c * 1024 + lane * 32;
+        if (kl >= H) break;  // this lane's chunk is past H (no load inside)
+        float pa[6] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+        const uint32_t w4[4] = {qv[c].x, qv[c].y, qv[c].z, qv[c].w};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t wd = w4[i] ^ 0x88888888u;
+            hc4_h2 wh[4];
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+                wh[p] = __builtin_bit_cast(hc4_h2, ((wd >> (4 * p)) & 0x000F000Fu) | 0x64006400u) - bias;
+#pragma unroll
+            for (int a = 0; a < 6; ++a) {
+                if (a >= T) break;
+                const hcd_h8 x8 = *(const hcd_h8*)&xh4[a * HP + hc4_pad_h(kl) + 8 * i];
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const hc4_h2 xp = {x8[p], x8[p + 4]};
+                    pa[a] = __builtin_amdgcn_fdot2(wh[p], xp, pa[a], false);
+                }
+            }
+        }
+#pragma unroll
+        for (int a = 0; a < 6; ++a) acc[a] += pa[a] * (float)qs[c];
+    }
+#pragma unroll
+    for (int a = 0; a < 6; ++a) {
+        if (a >= T) break;
+        const float v = warp_sum(acc[a]);
+        if (lane == 0) part[((size_t)s * T + a) * RP + r] = v;
+    }
+}
+
+#define HC_DOWN4(CH)                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(256)                                                                 \
+        hc_down4_##CH(float* part, float* inv, const float* x, const float* o, const float* inj, const bf16_t* w,     \
+                      const uint8_t* q, const _Float16* sc, const int8_t* signs, int T, int R, int RP, int C,         \
+                      int H, float eps) {                                                                             \
+        if (o)                                                                                                        \
+            hc_down4_body<CH, true>(part, inv, x, o, inj, w, q, sc, signs, T, R, RP, C, H, eps);                       \
+        else                                                                                                          \
+            hc_down4_body<CH, false>(part, inv, x, o, inj, w, q, sc, signs, T, R, RP, C, H, eps);                      \
+    }
+HC_DOWN4(2)
+HC_DOWN4(3)
+HC_DOWN4(4)
+
+// Warp per output column j: the C rows j C + s of mix_up (rows reordered by the loader) are C RP / 32 contiguous
+// 16-byte words, two per lane at most, loaded before anything else. ar [T, RP] is the rotated gate from hc_gate_dec.
+// mixed[t, j] = mean_s sigmoid(u_s) * xs * inv[t, s] * (1 + w[s, j]) with xs = x + o * inj_old (INJ), written back
+// to the streams. The epilogue's operands of a token are loaded together, none under a branch. Grid H / 8.
+template <bool INJ>
+__device__ __forceinline__ void hc_up4_body(float* mixed, float* x, const float* o, const float* inj_old,
+                                            const uint8_t* q, const _Float16* sc, const bf16_t* w, const float* inv,
+                                            const float* ar_in, int T, int R, int RP, int C, int H, float* ar) {
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
+    const int j = min((int)blockIdx.x * 8 + wave, H - 1);
+    // Only the first KU = R rounded up to 128 columns meet a non-zero gate (the rotated chunks past R are zero).
+    const int KU = (R + 127) / 128 * 128, KP = hc4_pad_f(KU), WR = KU / 32, NW = C * WR, G = RP / 128;
+    uint4 qv[2];
+    _Float16 qs[2];
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int idx = min(lane + 32 * u, NW - 1), row = j * C + idx / WR;
+        qv[u] = ((const uint4*)(q + (size_t)row * (RP / 2)))[idx % WR];
+        qs[u] = sc[(size_t)row * G + (idx % WR) / 4];
+    }
+    __builtin_amdgcn_sched_barrier(0);
+    float wj[4];
+#pragma unroll
+    for (int s = 0; s < 4; ++s) wj[s] = bf2f(w[min(s, C - 1) * H + j]) + 1.f;
+    for (int e = tid; e < T * KU; e += 256) ar[(e / KU) * KP + hc4_pad_f(e % KU)] = ar_in[(size_t)(e / KU) * RP + e % KU];
+    hc4_lds_barrier();
+    if ((int)blockIdx.x * 8 + wave >= H) return;
+    float acc[6][4];
+#pragma unroll
+    for (int a = 0; a < 6; ++a)
+#pragma unroll
+        for (int s = 0; s < 4; ++s) acc[a][s] = 0.f;
+#pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int idx = lane + 32 * u;
+        if (idx >= NW) break;
+        const int row = idx / WR, k0 = (idx % WR) * 32;
+        const uint32_t w4[4] = {qv[u].x, qv[u].y, qv[u].z, qv[u].w};
+        float wf[32];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+#pragma unroll
+            for (int e = 0; e < 8; ++e) wf[i * 8 + e] = (float)(((int32_t)(w4[i] << (28 - 4 * e))) >> 28);
+        const float scale = (float)qs[u];
+#pragma unroll
+        for (int a = 0; a < 6; ++a) {
+            if (a >= T) break;
+            const float4* xp = (const float4*)&ar[a * KP + hc4_pad_f(k0)];
+            float d = 0.f;
+#pragma unroll
+            for (int c = 0; c < 8; ++c) {
+                const float4 xv = xp[c];
+                d += xv.x * wf[c * 4] + xv.y * wf[c * 4 + 1] + xv.z * wf[c * 4 + 2] + xv.w * wf[c * 4 + 3];
+            }
+#pragma unroll
+            for (int s = 0; s < 4; ++s)
+                if (s == row) acc[a][s] += d * scale;
+        }
+    }
+#pragma unroll
+    for (int a = 0; a < 6; ++a) {
+        if (a >= T) break;
+        float xs[4], iv[4], g[4];
+        float ov = 0.f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const int sc_ = min(s, C - 1);
+            xs[s] = x[(size_t)a * C * H + (size_t)sc_ * H + j];
+            iv[s] = inv[a * C + sc_];
+            g[s] = INJ ? inj_old[a * C + sc_] : 0.f;
+        }
+        if constexpr (INJ) ov = o[(size_t)a * H + j];
+        float m = 0.f;
+#pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            if (s >= C) break;
+            const float u = warp_sum(acc[a][s]);
+            const float xv = INJ ? xs[s] + ov * g[s] : xs[s];
+            m += sigmoidf(u) * xv * iv[s] * wj[s];
+            if (INJ && lane == 0) x[(size_t)a * C * H + (size_t)s * H + j] = xv;
+        }
+        if (lane == 0) mixed[(size_t)a * H + j] = m / (float)C;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256) hc_up4(float* mixed, float* x, const float* o, const float* inj_old,
+                                                        const uint8_t* q, const _Float16* sc, const bf16_t* w,
+                                                        const float* inv, const float* ar_in, int T, int R, int RP,
+                                                        int C, int H) {
+    __shared__ __attribute__((aligned(16))) float ar[6 * (512 + 64)];
+    if (o)
+        hc_up4_body<true>(mixed, x, o, inj_old, q, sc, w, inv, ar_in, T, R, RP, C, H, ar);
+    else
+        hc_up4_body<false>(mixed, x, o, inj_old, q, sc, w, inv, ar_in, T, R, RP, C, H, ar);
+}

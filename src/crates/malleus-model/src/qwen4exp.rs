@@ -404,6 +404,95 @@ impl Model {
         let rp = h.down.n;
         let sd = cnt * hd;
         const SPLIT: usize = 4;
+        let fused = std::env::var("MALLEUS_HC_FUSED").map_or(true, |v| v != "0");
+        // MLS4 mixers, few tokens: three kernels instead of five, with the down split by stream so the whole GPU
+        // reads the weights, and the up one warp per output column over its C short rows.
+        if let (Weights::Mls4 { q: dq, sc: ds }, Weights::Mls4 { q: uq, sc: us }) = (&h.down.w, &h.up.w)
+            && fused
+            && t <= GEMV_MAX_T
+            && cnt <= 4
+            && hd.is_multiple_of(128)
+            && (1025..=4096).contains(&hd)
+            && rp.is_multiple_of(128)
+            && rp <= 512
+            && hcfg.rank + cnt <= rp
+            && h.up_inter
+            && h.up.k == rp
+        {
+            let (o, ij) = match inject {
+                Some((o, ij)) => (o.into(), ij.into()),
+                None => (Arg::U64(0), Arg::U64(0)),
+            };
+            let down = match hd.div_ceil(1024) {
+                2 => "hc_down4_2",
+                3 => "hc_down4_3",
+                _ => "hc_down4_4",
+            };
+            // Rows past rank + count only pad RP; the LDS rows carry a quarter more for the bank gaps.
+            self.k.get(down).launch(
+                ((hcfg.rank + cnt).div_ceil(8) as u32, cnt as u32, 1),
+                (256, 1, 1),
+                (t * (hd + hd / 4) * 2) as u32,
+                st,
+                &[
+                    (&hs.hu).into(),
+                    (&hs.inv).into(),
+                    x.into(),
+                    o,
+                    ij,
+                    (&h.norm).into(),
+                    dq.into(),
+                    ds.into(),
+                    (&self.signs).into(),
+                    t.into(),
+                    hcfg.rank.into(),
+                    rp.into(),
+                    cnt.into(),
+                    hd.into(),
+                    c.eps.into(),
+                ],
+            )?;
+            self.k.get("hc_gate_dec").launch(
+                ((t * rp / 128) as u32, 1, 1),
+                (128, 1, 1),
+                0,
+                st,
+                &[
+                    (&hs.ha).into(),
+                    inj_out.map_or(Arg::U64(0), |b| b.into()),
+                    (&hs.hu).into(),
+                    t.into(),
+                    hcfg.rank.into(),
+                    rp.into(),
+                    cnt.into(),
+                    cnt.into(),
+                    (&self.signs).into(),
+                ],
+            )?;
+            self.k.get("hc_up4").launch(
+                (hd.div_ceil(8) as u32, 1, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    out.into(),
+                    x.into(),
+                    o,
+                    ij,
+                    uq.into(),
+                    us.into(),
+                    (&h.norm).into(),
+                    (&hs.inv).into(),
+                    (&hs.ha).into(),
+                    t.into(),
+                    hcfg.rank.into(),
+                    rp.into(),
+                    cnt.into(),
+                    hd.into(),
+                ],
+            )?;
+            return Ok(());
+        }
         if let (Weights::Mls8 { q: dq, sc: ds }, Weights::Mls8 { q: uq, sc: us }) = (&h.down.w, &h.up.w)
             && t <= GEMV_MAX_T
             && cnt <= 4
@@ -413,7 +502,7 @@ impl Model {
             // Every row count up to GEMV_MAX_T, not only the single token: the fused kernels keep activations in fp16
             // and sum in their own order, so a verify of t rows must take the same path as the t serial steps it is
             // checked against (`spec-exact`). Each row is computed independently of t, which makes them identical.
-            if hd <= 2560 && rp <= 384 && std::env::var("MALLEUS_HC_FUSED").map_or(true, |v| v != "0") {
+            if hd <= 2560 && rp <= 384 && fused {
                 // Two kernels: inject + norm + rotation + split-K down per stream; gate + up + mix + state update.
                 let (o, ij) = match inject {
                     Some((o, ij)) => (o.into(), ij.into()),
