@@ -114,7 +114,22 @@ impl MemInfo {
     pub fn read() -> Option<MemInfo> {
         let ram = std::fs::read_to_string("/proc/meminfo")
             .ok()
-            .and_then(|t| Self::parse(&t));
+            .and_then(|t| Self::parse(&t))
+            .map(|mut m| {
+                let arc = std::fs::read_to_string("/proc/spl/kstat/zfs/arcstats")
+                    .ok()
+                    .and_then(|t| zfs_arc_reclaimable(&t))
+                    .filter(|&a| a > 0);
+                if let Some(a) = arc {
+                    eprintln!(
+                        "memory: the ZFS ARC holds {:.1} GiB above its floor, counted as available (it shrinks under \
+                         pressure, MemAvailable leaves it out)",
+                        a as f64 / GIB as f64
+                    );
+                    m.available = (m.available + a).min(m.total);
+                }
+                m
+            });
         let gtt = Self::read_gtt();
         let cgroup = Self::read_cgroup();
         let over = std::env::var("MALLEUS_HOST_RAM_GIB")
@@ -582,6 +597,22 @@ pub fn sessions() -> usize {
         .unwrap_or(1)
 }
 
+/// The ZFS ARC above its floor (`size - c_min` of `/proc/spl/kstat/zfs/arcstats`), in bytes. The kernel shrinks the
+/// ARC when memory is asked for, but `MemAvailable` does not count it: on the gfx90c host (#13) it held 39 GiB of
+/// 61 and the pre-flight saw 19 GiB free.
+fn zfs_arc_reclaimable(text: &str) -> Option<u64> {
+    let field = |key: &str| {
+        text.lines().find_map(|l| {
+            let mut it = l.split_whitespace();
+            if it.next()? != key {
+                return None;
+            }
+            it.nth(1)?.parse::<u64>().ok()
+        })
+    };
+    Some(field("size")?.saturating_sub(field("c_min")?))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +767,10 @@ mod tests {
     #[test]
     fn missing_available_is_not_a_number() {
         assert!(MemInfo::parse("MemTotal: 1 kB\n").is_none());
+        let arc = "13 1 0x01 123 33456 1 2\nname type data\nhits 4 100\nc 4 42403360768\nc_min 4 2040109466\n\
+                   c_max 4 64639574016\nsize 4 42199015424\n";
+        assert_eq!(zfs_arc_reclaimable(arc), Some(42199015424 - 2040109466));
+        assert_eq!(zfs_arc_reclaimable("name type data\nsize 4 10\n"), None);
         assert!(MemInfo::parse("").is_none());
     }
 

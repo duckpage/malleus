@@ -218,7 +218,7 @@ impl VisionModel {
         t: usize,
         act: i32,
     ) -> Result<()> {
-        if wmma() {
+        if wmma() && k.has("gemm_bf16_wmma_h") {
             let args: [Arg; 10] = [
                 out.into(),
                 x.into(),
@@ -345,7 +345,7 @@ impl VisionModel {
                 hd.into(),
                 scale.into(),
             ];
-            if wmma() && hd <= 80 {
+            if wmma() && hd <= 80 && k.has("vision_attention_wmma") {
                 let grid = (p.div_ceil(64) as u32, c.heads as u32, 1);
                 k.get("vision_attention_wmma").launch(grid, (128, 1, 1), 0, &s, &args)?;
             } else {

@@ -4,7 +4,13 @@ use std::collections::HashMap;
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
 
-pub const SUPPORTED_ARCHS: &[&str] = &["gfx1150", "gfx1151"];
+pub const SUPPORTED_ARCHS: &[&str] = &["gfx90c", "gfx1150", "gfx1151"];
+
+/// Whether `arch` has the gfx11 matrix cores every WMMA kernel needs. A target without them (gfx90c) is built
+/// without those kernels (build.rs, `__has_builtin` guards) and its profile takes the SIMD paths.
+pub fn matrix_cores(arch: &str) -> bool {
+    arch != "gfx90c"
+}
 
 const KERNEL_NAMES: &[(&str, &[&str])] = &[
     ("bench", &["bw_read", "bw_copy"]),
@@ -235,6 +241,10 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
     ),
     ("mls1", &["gemv_mls1", "gemm_mls1"]),
     ("mls2", &["gemv_mls2", "gemm_mls2", "moe_gate_up2", "moe_down2"]),
+    (
+        "simd",
+        &["gemm_simd_mls4", "gemm_simd_mls8", "moe_gather_f32", "moe_gemm_expert"],
+    ),
     ("mls3", &["gemv_mls3", "gemm_mls3", "moe_gate_up3", "moe_down3"]),
     ("kda", &["kda_scan", "kda_conv_norm"]),
     (
@@ -358,19 +368,32 @@ impl Kernels {
     pub fn load(arch: &str) -> Result<Self> {
         let mut map = HashMap::new();
         for (module, names) in KERNEL_NAMES {
-            let obj = KERNEL_OBJECTS
-                .iter()
-                .find(|(a, m, _)| *a == arch && m == module)
-                .with_context(|| format!("no code object '{module}' built for {arch}"))?;
+            let Some(obj) = KERNEL_OBJECTS.iter().find(|(a, m, _)| *a == arch && m == module) else {
+                // A target without matrix cores is built without some modules; any other missing one is a build bug.
+                anyhow::ensure!(!matrix_cores(arch), "no code object '{module}' built for {arch}");
+                continue;
+            };
             let m = Module::load(obj.2)?;
             for n in *names {
-                map.insert(*n, m.function(n)?);
+                match m.function(n) {
+                    Ok(f) => {
+                        map.insert(*n, f);
+                    }
+                    // The WMMA kernels of a mixed module are not emitted there; the selectors ask `has`.
+                    Err(_) if !matrix_cores(arch) => {}
+                    Err(e) => return Err(e.into()),
+                }
             }
         }
         Ok(Kernels {
             arch: arch.to_string(),
             map,
         })
+    }
+
+    /// Whether this target was built with `name`: the selectors ask it where a path exists only with matrix cores.
+    pub fn has(&self, name: &str) -> bool {
+        self.map.contains_key(name)
     }
 
     pub fn get(&self, name: &str) -> &Kernel {
@@ -391,7 +414,8 @@ pub fn select_device() -> Result<String> {
             Ok(d.arch.clone())
         }
         [] => bail!(
-            "no supported GPU (gfx1150/gfx1151) found among {:?}; check /dev/kfd and the render node passed to the container",
+            "no supported GPU ({}) found among {:?}; check /dev/kfd and the render node passed to the container",
+            SUPPORTED_ARCHS.join("/"),
             devs.iter().map(|d| d.arch.as_str()).collect::<Vec<_>>()
         ),
         _ => bail!("more than one supported GPU visible; restrict with HIP_VISIBLE_DEVICES"),

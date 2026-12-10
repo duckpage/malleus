@@ -143,9 +143,11 @@ pub fn gather_kernel(arch: &str, ratio: usize, budget: usize) -> &'static str {
 /// key-split one and the decode selection kernel read V^T, whose 4-row blocks are aligned 8-byte runs when the
 /// indexer block is a multiple of 4. At 1M tokens the copy is ~1 GB per attention layer.
 pub fn keeps_v_rows(cfg: &Config, arch: &str) -> bool {
-    cfg.indexer
-        .as_ref()
-        .is_some_and(|ic| gather_kernel(arch, ic.ratio, ic.budget) != "attention_gather_ks")
+    crate::kernels::matrix_cores(arch)
+        && cfg
+            .indexer
+            .as_ref()
+            .is_some_and(|ic| gather_kernel(arch, ic.ratio, ic.budget) != "attention_gather_ks")
 }
 
 /// `MALLEUS_HIDDEN_DUMP=<dir>`: for every attention layer, writes the layer input and the K of the chunk being
@@ -267,7 +269,8 @@ impl Model {
         let scale = 1.0 / (c.head_dim as f32).sqrt() * ls.mscale;
         let gather = match (ls.idx.as_ref(), &c.indexer) {
             (Some(is), Some(ic))
-                if t >= ATTN_WMMA_MIN
+                if self.matrix_cores()
+                    && t >= ATTN_WMMA_MIN
                     // Below ~5x the budget the masked WMMA kernel is as fast. `MALLEUS_GATHER_MIN` is
                     // that factor, in units of the indexer budget, so the crossover can be measured
                     // instead of assumed.
@@ -374,7 +377,7 @@ impl Model {
                     ],
                 )?;
             }
-        } else if t >= ATTN_WMMA_MIN {
+        } else if self.matrix_cores() && t >= ATTN_WMMA_MIN {
             self.k.get(attn_wmma_kernel(&self.k.arch)).launch(
                 ((t.div_ceil(64) * c.n_heads) as u32, 1, 1),
                 (256, 1, 1),
@@ -403,6 +406,7 @@ impl Model {
         } else if let (Some(is), Some(ic)) = (ls.idx.as_ref().filter(|is| is.sel.is_some()), &c.indexer)
             && let Some((list, lrows)) = is.list
             && std::env::var("MALLEUS_ATTN_SEL").map_or(true, |v| v != "0")
+            && (self.matrix_cores() || t < ATTN_WMMA_MIN)
         {
             // Sparse decode / verify: only the listed blocks and the tail (~budget keys per query).
             let (_, sel, _, w) = is.sel.context("selection")?;
@@ -447,35 +451,57 @@ impl Model {
                 &[rowof(&sc.small3, qw), ls.attn_part.into(), nsplit.into()],
             )?;
         } else {
+            // The partials hold ATTN_WMMA_MIN - 1 queries; a longer input (a target without matrix cores) goes in
+            // slices of that many, each reading its own first position from `sc.slice_len`.
             let nsplit = (ls.len + t).div_ceil(ATTN_SPLIT);
-            self.k.get("attention_split").launch(
-                ((t * c.n_heads) as u32, nsplit as u32, 1),
-                (256, 1, 1),
-                0,
-                st,
-                &[
-                    ls.attn_part.into(),
-                    rowof(&sc.small2, qw),
-                    kc.into(),
-                    vc.into(),
-                    len_dev,
-                    c.n_heads.into(),
-                    c.n_kv.into(),
-                    scale.into(),
-                    ctx.into(),
-                    nsplit.into(),
-                    sel_args[0],
-                    words.into(),
-                    ratio.into(),
-                ],
-            )?;
-            self.k.get("attention_combine").launch(
-                ((t * c.n_heads) as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                st,
-                &[rowof(&sc.small3, qw), ls.attn_part.into(), nsplit.into()],
-            )?;
+            let rows = ATTN_WMMA_MIN - 1;
+            ensure!(
+                t <= rows || sc.slice_len.is_some(),
+                "split attention over {t} queries without slice positions"
+            );
+            for (k, o) in (0..t).step_by(rows).enumerate() {
+                let tt = rows.min(t - o);
+                let at = |b: &DeviceBuffer, w: usize| Arg::U64(b.addr() + ((r0 + o) * w * 4) as u64);
+                let pos = match (&sc.slice_len, k) {
+                    (_, 0) => len_dev,
+                    (Some(b), _) => Arg::U64(b.addr() + (k * 4) as u64),
+                    (None, _) => unreachable!(),
+                };
+                // The selection bitsets are per query, `words` each.
+                let sel = match sel_args[0] {
+                    Arg::Ptr(p) if p != 0 => Arg::Ptr(p + (o * words * 4) as u64),
+                    Arg::U64(p) if p != 0 => Arg::U64(p + (o * words * 4) as u64),
+                    a => a,
+                };
+                self.k.get("attention_split").launch(
+                    ((tt * c.n_heads) as u32, nsplit as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        ls.attn_part.into(),
+                        at(&sc.small2, qw),
+                        kc.into(),
+                        vc.into(),
+                        pos,
+                        c.n_heads.into(),
+                        c.n_kv.into(),
+                        scale.into(),
+                        ctx.into(),
+                        nsplit.into(),
+                        sel,
+                        words.into(),
+                        ratio.into(),
+                    ],
+                )?;
+                self.k.get("attention_combine").launch(
+                    ((tt * c.n_heads) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[at(&sc.small3, qw), ls.attn_part.into(), nsplit.into()],
+                )?;
+            }
         }
         Ok(())
     }
@@ -597,7 +623,7 @@ impl Model {
             )?;
             Ok(())
         };
-        if t >= DN_CHUNK && std::env::var_os("MALLEUS_DN_SCAN").is_none() {
+        if self.matrix_cores() && t >= DN_CHUNK && std::env::var_os("MALLEUS_DN_SCAN").is_none() {
             if np > 0 {
                 scan(0, Arg::U64(0))?;
             }

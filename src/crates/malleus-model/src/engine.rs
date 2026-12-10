@@ -448,6 +448,9 @@ impl Model {
             }
             None => None,
         };
+        // A target without matrix cores (gfx90c) keeps every prefill on the SIMD kernels: no int8 or int4 activation
+        // path, no 16-row WMMA GEMM in decode.
+        let mc = crate::kernels::matrix_cores(&kernels.arch);
         Ok(Model {
             weight_bytes: up.bytes + cache_bytes,
             expert_stage,
@@ -469,11 +472,11 @@ impl Model {
             signs,
             d16p: DeviceBuffer::zeroed(D16_PART_BYTES)?,
             d16q: std::sync::Mutex::new(HashMap::new()),
-            d16: d16_mode(),
+            d16: if mc { d16_mode() } else { 0 },
             scratch_cache: std::sync::Mutex::new(None),
             stream: Stream::new()?,
             quant_mode: std::sync::atomic::AtomicU8::new(0),
-            prefill_a8: std::env::var("MALLEUS_PREFILL_GEMM").map_or(true, |v| v != "f16"),
+            prefill_a8: mc && std::env::var("MALLEUS_PREFILL_GEMM").map_or(true, |v| v != "f16"),
             w4_max_t: std::env::var("MALLEUS_W4_MAX_T")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -483,6 +486,7 @@ impl Model {
             // default follows the GPU: a file without the int8 expert copies (W4A8) then runs the fast path here
             // without needing the environment.
             moe_w4a4: match std::env::var("MALLEUS_MOE_W4A4").unwrap_or_default().as_str() {
+                _ if !mc => 0,
                 "0" => 0,
                 "glu" => 2,
                 // An empty variable counts as unset: a container that forwards an optional setting passes it as
@@ -1032,6 +1036,17 @@ impl Model {
         Ok(())
     }
 
+    /// Whether this GPU has the gfx11 matrix cores the WMMA kernels need (`kernels::matrix_cores`).
+    pub(crate) fn matrix_cores(&self) -> bool {
+        crate::kernels::matrix_cores(&self.k.arch)
+    }
+
+    /// Pairs per tile of the grouped MoE, which sizes the sort's tile list: MOE_BM for the WMMA kernels, 8 for the
+    /// SIMD `moe_gemm_expert`.
+    pub(crate) fn moe_tile_rows(&self) -> usize {
+        if self.matrix_cores() { MOE_BM } else { 8 }
+    }
+
     pub(crate) fn take_scratch(&self, t: usize) -> Result<Scratch> {
         let cached = self.scratch_cache.lock().unwrap().take();
         if let Some(sc) = cached {
@@ -1080,6 +1095,11 @@ impl Model {
             .try_into()
             .map_err(|_| anyhow::anyhow!("step header views"))?;
         Ok(Scratch {
+            slice_len: if self.matrix_cores() {
+                None
+            } else {
+                Some(DeviceBuffer::zeroed(cap.div_ceil(ATTN_WMMA_MIN - 1) * 4 + 4)?)
+            },
             cap,
             x: f32s(cap * c.hidden)?,
             hn: f32s(cap * c.hidden)?,
@@ -1148,7 +1168,7 @@ impl Model {
                         offs: DeviceBuffer::alloc((e1 + 1) * 4)?,
                         perm: DeviceBuffer::alloc(p * 4)?,
                         pos: DeviceBuffer::alloc(p * 4)?,
-                        tiles: DeviceBuffer::alloc((p.div_ceil(MOE_BM) + 3 * e1 + 1) * 8)?,
+                        tiles: DeviceBuffer::alloc((p.div_ceil(self.moe_tile_rows()) + 3 * e1 + 1) * 8)?,
                         ntiles: DeviceBuffer::alloc(8)?,
                         xg: DeviceBuffer::alloc(p * latent)?,
                         xgs: f32s(p * latent.div_ceil(128))?,
@@ -1173,7 +1193,7 @@ impl Model {
                         offs: DeviceBuffer::alloc((e1 + 1) * 4)?,
                         perm: DeviceBuffer::alloc(p * 4)?,
                         pos: DeviceBuffer::alloc(p * 4)?,
-                        tiles: DeviceBuffer::alloc((p.div_ceil(MOE_BM) + 3 * e1 + 1) * 8)?,
+                        tiles: DeviceBuffer::alloc((p.div_ceil(self.moe_tile_rows()) + 3 * e1 + 1) * 8)?,
                         ntiles: DeviceBuffer::alloc(8)?,
                         xg: DeviceBuffer::alloc(p * c.hidden)?,
                         xgs: f32s(p * c.hidden.div_ceil(128))?,
@@ -1397,7 +1417,8 @@ impl Model {
         // a transform folds it in `rot_quant_i4_row`, the int4 twin of the int8 row path, so o_proj and out_proj no
         // longer have to stay on int8 and on the MLS8 copy of their weights.
         let plain = matches!(act, Act::X(_) | Act::Same(_) | Act::SiluMul(..));
-        let a4 = dense_w4a4()
+        let a4 = self.matrix_cores()
+            && dense_w4a4()
             && matches!(w.w, Weights::Mls4 { .. })
             && (plain || (dense_w4a4_acts() && self.fused_ok(t)))
             && dense_a4_shape(w.n, w.k);
@@ -1629,7 +1650,7 @@ impl Model {
             self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
             return Ok(());
         }
-        if t >= WMMA_MIN_TOKENS {
+        if self.matrix_cores() && t >= WMMA_MIN_TOKENS {
             let (q, sc, int8) = match (&w.w, &w.prefill) {
                 (Weights::Mls1 { .. }, _) => bail!("MLS1 has no WMMA path yet: it runs on the decode GEMV"),
                 (_, Some((q, sc))) => (q, sc, 1i32),
@@ -1664,6 +1685,36 @@ impl Model {
             ];
             self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
             return Ok(());
+        }
+        // Without matrix cores, above a tile the tiled SIMD GEMM (kernels/simd.hip): a block of 64 tokens shares one
+        // read of each weight tile, and four N tiles share one staging of the activations.
+        if !self.matrix_cores() && t > 32 && w.k.is_multiple_of(64) {
+            let simd = match (&w.w, &w.prefill) {
+                (_, Some((q, sc))) => Some(("gemm_simd_mls8", q, sc)),
+                (Weights::Mls4 { q, sc }, None) => Some(("gemm_simd_mls4", q, sc)),
+                (Weights::Mls8 { q, sc }, None) => Some(("gemm_simd_mls8", q, sc)),
+                _ => None,
+            };
+            if let Some((name, q, sc)) = simd {
+                let rot = [xr.into(), x.into(), (&self.signs).into(), w.k.into()];
+                self.k
+                    .get("hadamard128")
+                    .launch((chunks, 1, 1), (128, 1, 1), 0, s, &rot)?;
+                // SGEMM_BN * SGEMM_NB rows and 64 tokens a block, as in kernels/simd.hip.
+                let grid = (w.n.div_ceil(48 * 4) as u32, t.div_ceil(64) as u32, 1);
+                let args = [
+                    out.into(),
+                    xr.into(),
+                    q.into(),
+                    sc.into(),
+                    t.into(),
+                    w.n.into(),
+                    w.k.into(),
+                    (acc as i32).into(),
+                ];
+                self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
+                return Ok(());
+            }
         }
         // MLS4 GEMVs of a few tokens rotate their input while staging it.
         let fused_rot =
@@ -2929,7 +2980,7 @@ impl Model {
         if let Some(norm) = norm {
             self.rmsnorm(st, &sc.hn, &sc.x, norm, t, h)?;
         }
-        if t >= 16 && h.is_multiple_of(32) {
+        if self.matrix_cores() && t >= 16 && h.is_multiple_of(32) {
             self.k.get("gemm_bf16_wmma").launch(
                 (e1.div_ceil(64) as u32, t.div_ceil(64) as u32, 1),
                 (256, 1, 1),
@@ -3355,6 +3406,116 @@ impl Model {
                     )?;
                 }
                 self.k.get(if yh { "moe_combine_yh" } else { "moe_combine" }).launch(
+                    (t as u32, h.div_ceil(1024) as u32, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        out.into(),
+                        (&ms.y).into(),
+                        (&ms.w).into(),
+                        (&ms.pos).into(),
+                        slots.into(),
+                        h.into(),
+                        (accumulate as i32).into(),
+                    ],
+                )?;
+            }
+            // Without matrix cores, the MoE grouped by expert (kernels/simd.hip): one block per expert tile reads its
+            // weights once for all its pairs instead of once per (token, slot). The tiles are 8 pairs, so it runs where
+            // the sort's tile list (sized for MOE_BM) holds them; `MALLEUS_MOE_GROUPED=0` keeps the per-pair path.
+            _ if !self.matrix_cores()
+                && t > GEMV_MAX_T
+                && p.div_ceil(8) + e1 <= ms.tiles.len() / 8
+                && cache.is_none()
+                && m.gu.is_some()
+                && m.down.is_some()
+                && !m.gu_mls3
+                && !m.down_mls3
+                && !m.gu_mls2
+                && !m.down_mls2
+                && !self.moe_y_half
+                && std::env::var("MALLEUS_MOE_GROUPED").map_or(true, |v| v != "0") =>
+            {
+                const TILE: usize = 8;
+                // Rotated once for the chunk; `sc.hn` stays unrotated for the shared expert of the same layer.
+                self.k.get("hadamard128").launch(
+                    ((t * h / 128) as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    st,
+                    &[(&sc.xr).into(), (&sc.hn).into(), (&self.signs).into(), h.into()],
+                )?;
+                self.k.get("moe_sort").launch(
+                    (1, 1, 1),
+                    (1024, 1, 1),
+                    0,
+                    st,
+                    &[
+                        (&ms.offs).into(),
+                        (&ms.perm).into(),
+                        (&ms.pos).into(),
+                        (&ms.tiles).into(),
+                        (&ms.ntiles).into(),
+                        (&ms.ids).into(),
+                        p.into(),
+                        e1.into(),
+                        TILE.into(),
+                        0usize.into(),
+                        0usize.into(),
+                    ],
+                )?;
+                // `ms.y` holds the gathered activations first and the expert outputs after the down GEMM.
+                self.k.get("moe_gather_f32").launch(
+                    (p as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        (&ms.y).into(),
+                        (&sc.xr).into(),
+                        (&ms.perm).into(),
+                        slots.into(),
+                        p.into(),
+                        h.into(),
+                    ],
+                )?;
+                let max_tiles = p.div_ceil(TILE) + e1;
+                let gemm = |out: &DeviceBuffer, x: &DeviceBuffer, q: Arg, s: Arg, n: usize, k: usize| {
+                    self.k.get("moe_gemm_expert").launch(
+                        (max_tiles as u32, n.div_ceil(512) as u32, 1),
+                        (256, 1, 1),
+                        0,
+                        st,
+                        &[
+                            out.into(),
+                            x.into(),
+                            q,
+                            s,
+                            (&ms.offs).into(),
+                            (&ms.tiles).into(),
+                            (&ms.ntiles).into(),
+                            n.into(),
+                            k.into(),
+                        ],
+                    )
+                };
+                gemm(&ms.gu, &ms.y, gu_q, gu_s, 2 * i, h)?;
+                self.k.get("moe_act").launch(
+                    ((p * i / 128) as u32, 1, 1),
+                    (128, 1, 1),
+                    0,
+                    st,
+                    &[
+                        (&ms.act).into(),
+                        (&ms.gu).into(),
+                        (&self.signs).into(),
+                        i.into(),
+                        m.swiglu.0.into(),
+                    ],
+                )?;
+                gemm(&ms.y, &ms.act, dn_q, dn_s, h, i)?;
+                self.k.get("moe_combine").launch(
                     (t as u32, h.div_ceil(1024) as u32, 1),
                     (256, 1, 1),
                     0,

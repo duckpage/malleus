@@ -215,6 +215,8 @@ extern "C" __global__ void vision_attention(float* out, const float* qkv, int P,
     out[((size_t)p * H + h) * D + d] = o / L;
 }
 
+// gfx11 matrix cores only: not emitted for a target without them (gfx90c), whose profile never selects it.
+#if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 // The same attention on WMMA (f16 operands, fp32 accumulation, online softmax in base 2): one block per 64 queries
 // of one head, four waves of 16 queries, keys staged 64 at a time. D <= 80, padded to 80 with zeros.
 typedef _Float16 vh16 __attribute__((ext_vector_type(16)));
@@ -321,3 +323,4 @@ extern "C" __global__ void __launch_bounds__(128) vision_attention_wmma(float* o
             if (q < P && d < D) out[((size_t)q * H + h) * D + d] = o[f][i] / l[i];
         }
 }
+#endif

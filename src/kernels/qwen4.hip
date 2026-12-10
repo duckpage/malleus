@@ -1176,6 +1176,8 @@ extern "C" __global__ void hc_mix_inv(float* mixed, const float* u, const bf16_t
     mixed[i] = acc / (float)C;
 }
 
+// gfx11 matrix cores only: not emitted for a target without them (gfx90c), whose profile never selects it.
+#if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 // out[T, N] = x[T, K] . W[N, K]^T with bf16 weights on WMMA (bf16 operands, fp32 accumulation): 64 x 64 tiles,
 // 8 waves of 16 x 32, K staged 32 at a time. K a multiple of 32.
 typedef short bf16x16 __attribute__((ext_vector_type(16)));
@@ -1248,6 +1250,8 @@ extern "C" __global__ void __launch_bounds__(256) gemm_bf16_wmma_h(float* out, c
                                                                   int N, int K, int ldx, int ldo, int wld, int woff) {
     gemm_bf16_wmma_body<true>(out, x, W, T, N, K, ldx, ldo, wld, woff);
 }
+
+#endif
 
 // Sorted list of the blocks set in each query's selection bitset (list [T, L], cnt [T]); one 256-thread block per
 // query, each thread owns a contiguous range of words.
@@ -1588,6 +1592,16 @@ extern "C" __global__ void __launch_bounds__(256) hc_up_fused(float* mixed, bf16
 
 typedef _Float16 hc4_h2 __attribute__((ext_vector_type(2)));
 
+// fdot2 where the target has it (dot10-insts); two FMAs on one without (gfx90c), the same products in fp32.
+template <typename H2>
+__device__ __forceinline__ float fdot2c(H2 a, H2 b, float c) {
+#if __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+    return fmaf((float)a.y, (float)b.y, fmaf((float)a.x, (float)b.x, c));
+#endif
+}
+
 // Block barrier for an LDS hand-off only: __syncthreads() would also wait for the weight loads still in flight.
 __device__ __forceinline__ void hc4_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
@@ -1698,7 +1712,7 @@ __device__ __forceinline__ void hc_down4_body(float* part, float* inv, const bf1
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     const hc4_h2 xp = {x8[p], x8[p + 4]};
-                    pa[a] = __builtin_amdgcn_fdot2(wh[p], xp, pa[a], false);
+                    pa[a] = fdot2c(wh[p], xp, pa[a]);
                 }
             }
         }

@@ -103,7 +103,7 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 | `MALLEUS_NGRAM_WARM` | `1` (default off) | Read the whole n-gram table at startup to warm the page cache. |
 | `MALLEUS_ROPE_YARN` | factor > 1, default `1` (off) | YaRN scaling to go past the native 262144 positions (the container uses `2` at 512k). |
 | `MALLEUS_ROPE_ORIG` | positions, default `262144` | Native rope length the YaRN ramp is built on. |
-| `MALLEUS_GPU_TARGETS` | build time, default `gfx1150;gfx1151` | Architectures the kernels are compiled for. |
+| `MALLEUS_GPU_TARGETS` | build time, default `gfx90c;gfx1150;gfx1151` | Architectures the kernels are compiled for. gfx90c has no matrix cores: it is built without the WMMA modules and runs every prefill on the SIMD kernels. |
 | `MALLEUS_RPATH` | build time, any value | Link the binary with `rpath=$ORIGIN/../lib`, which the container image needs. |
 | `MALLEUS_DUMP_DIR` | directory (off) | Debug: write layer buffers as `{tag}.f32` for a layer-by-layer comparison. |
 | `MALLEUS_EXPERT_CACHE_VERIFY` | any value (default off) | Debug: after every expert fetch, read the slot back and compare it with the file. |

@@ -35,7 +35,7 @@ RUN /opt/rocm-venv/bin/pip install --no-cache-dir --index-url ${ROCM_INDEX} \
 ENV PATH=/opt/rocm-venv/bin:${PATH}
 
 FROM dev AS build
-ARG MALLEUS_GPU_TARGETS="gfx1150;gfx1151"
+ARG MALLEUS_GPU_TARGETS="gfx90c;gfx1150;gfx1151"
 # The version the binary reports comes from the git tag the CI builds (passed as VERSION, the leading "v" stripped
 # below), not from Cargo.toml: a released image must say what it is even if the manifest was not bumped.
 ARG VERSION=dev
@@ -49,7 +49,7 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     && sh deploy/collect-runtime-libs.sh /out/bin/malleus /out
 
 FROM ${DEBIAN_IMAGE} AS runtime
-ARG MALLEUS_GPU_TARGETS="gfx1150;gfx1151"
+ARG MALLEUS_GPU_TARGETS="gfx90c;gfx1150;gfx1151"
 ARG ROCM_VERSION=7.14.1
 ARG VERSION=dev
 ARG REVISION=unknown

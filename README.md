@@ -30,7 +30,7 @@ it, and quality sits at `Q4_K_M`.
 |---|---|
 | Models | Eleven carried, seven published: [one page each](docs/models/README.md) |
 | Best measured | Qwen4-35B-A3B **942 tok/s** at 1M, Qwen3.8-Flash-Next **1258 tok/s** at 512K, Ornith-1.5-35B-A3B **2.83x** llama.cpp at 131K |
-| Hardware | AMD RDNA 3.5 APUs (gfx1150, gfx1151); a CPU backend is in development |
+| Hardware | AMD RDNA 3.5 APUs (gfx1150, gfx1151); Vega APUs (gfx90c, Ryzen 5000U) on SIMD kernels, Qwen4 measured; a CPU backend is in development |
 | API | OpenAI Chat Completions + Anthropic Messages, streaming, tool calls, `logprobs`, image input, one port |
 | Speculative decoding | MTP head + chained drafts, verified in one pass |
 
@@ -44,7 +44,7 @@ enough for the model.
 ```sh
 # build the dev container (Podman or Docker)
 podman build -f deploy/Containerfile --target runtime \
-  --build-arg MALLEUS_GPU_TARGETS="gfx1150;gfx1151" -t malleus:dev .
+  --build-arg MALLEUS_GPU_TARGETS="gfx90c;gfx1150;gfx1151" -t malleus:dev .
 
 # convert an upstream bf16 model to a .malleus file: one 4-bit copy, the faster file
 malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4.malleus

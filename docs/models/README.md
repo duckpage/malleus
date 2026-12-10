@@ -15,7 +15,7 @@ run profile carries `malleus.json` next to its weights.
 
 | Model | File | On disk | Hardware | Quantization | At depth (speed kept, recall) |
 |---|---|---|---|---|---|
-| [Qwen4-35B-A3B](qwen4-35b-a3b.md) — text + images, 1M native | `qwen4-35b-a3b-mls4.malleus` | 42.2 GB | gfx1150, gfx1151 (1M on gfx1151) | MLS4 GPTQ, mixers MLS4 + MLS8 prefill copy | 1M: prefill 48 %, decode 95 % of 8K; recall 4/4 at 1M (gfx1151) |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md) — text + images, 1M native | `qwen4-35b-a3b-mls4.malleus` | 42.2 GB | gfx1150, gfx1151 (1M on gfx1151), gfx90c (SIMD) | MLS4 GPTQ, mixers MLS4 + MLS8 prefill copy | 1M: prefill 48 %, decode 95 % of 8K; recall 4/4 at 1M (gfx1151) |
 | [Qwen3.8-Flash-Next](qwen38-flash-next.md) — text, 512K | `qwen38-flash-next-mls4.malleus` | 124.6 GB | gfx1151 | MLS4 + MLS8 dense (prefill); MLS2 opt-in | 512K: prefill 81 % of 6K, decode 46-63 against 62 tok/s fresh; recall 10/10 at 512K (gfx1151) |
 | [Inkling-2-Mini](inkling-2-mini.md) — text + images, 256K | `inkling-2-mini-mls4.malleus` | 15.43 GB | gfx1150, gfx1151 | MLS4 + MLS8 attention | 256K: decode 34 % of fresh (53 % at 128K); prefill 50 % from 32K to 128K; recall not measured (gfx1150) |
 | [Hy4-flash](hy4-flash.md) — text + images, 1M | `hy4-flash-mls4-mls8-dense.malleus` | 121.9 GB | gfx1151 | MLS4 + MLS8 dense (prefill) | speed at depth not measured; recall at 1 037 046 tokens (gfx1151) |

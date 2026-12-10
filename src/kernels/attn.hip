@@ -7,6 +7,8 @@ typedef _Float16 fa_half16 __attribute__((ext_vector_type(16)));
 typedef float fa_float8 __attribute__((ext_vector_type(8)));
 typedef unsigned int fa_u4 __attribute__((ext_vector_type(4)));
 
+// gfx11 matrix cores only: not emitted for a target without them (gfx90c), whose profile never selects it.
+#if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 // Causal GQA prefill attention on fp16 WMMA (flash-attention style). Block = 64 query tokens of one q head and 8
 // waves: wave w takes 16 rows (w % 4) and half of the head dims (w / 4), with its half of Q in registers; the two
 // halves of each Q K^T tile are summed through LDS, then each wave keeps the softmax state and O (16 x 128) of its
@@ -361,6 +363,8 @@ extern "C" __global__ void __launch_bounds__(256) attention_wmma_t(float* out, c
     attn3_impl<32>(out, q, kc, vtc, T, cache_pos0, nh, nkv, scale, ctx, sel, uni, W, R, mass, mstride, mtiles);
 }
 
+#endif
+
 // Decode / short-prompt attention, split over the keys (flash-decoding): block = (token t, q head, 256-key split),
 // 8 waves of 32 keys; lane = key for the scores, and the V^T pass reads the key-vector-major layout below with
 // lane = one of 32 consecutive dims (one coalesced 512-byte request per 8-key group).
@@ -484,6 +488,8 @@ extern "C" __global__ void __launch_bounds__(256) attention_combine(float* out, 
     out[(size_t)th * HD + d] = o / L;
 }
 
+// gfx11 matrix cores only: not emitted for a target without them (gfx90c), whose profile never selects it.
+#if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 typedef _Float16 h16 __attribute__((ext_vector_type(16)));
 typedef float f8 __attribute__((ext_vector_type(8)));
 // Two adjacent 8-dim groups of one key, as the WMMA fragment wants them.
@@ -985,6 +991,8 @@ extern "C" __global__ void __launch_bounds__(256) attention_gather_u(float* out,
         }
     }
 }
+
+#endif
 
 // --------------------------------------------------------------------------------------------- microbenchmark
 // The addressing of the old `attention_split` with no math, to tell a bandwidth problem from a compute problem

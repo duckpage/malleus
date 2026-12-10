@@ -245,6 +245,9 @@ pub(crate) struct Scratch {
     /// The inputs the host writes at every step, in one allocation so that a decode step uploads them with one
     /// host copy instead of three: [len, pad x 3, ids x cap, pos x 3 cap] as i32. `len_dev`, `ids` and `pos` are
     /// windows into it.
+    /// First KV position of each ATTN_WMMA_MIN - 1 query slice of the split attention (`len + k * 15`), on a target
+    /// without matrix cores, where every prefill takes that kernel; None elsewhere.
+    pub(crate) slice_len: Option<DeviceBuffer>,
     pub(crate) hdr: DeviceBuffer,
     pub(crate) ids: DeviceBuffer,
     pub(crate) pos: DeviceBuffer,
@@ -325,6 +328,11 @@ impl Scratch {
             ids.len() <= self.cap && pos.len() == 3 * ids.len(),
             "step larger than the scratch"
         );
+        if let Some(b) = &mut self.slice_len {
+            let rows = (ATTN_WMMA_MIN - 1) as i32;
+            let v: Vec<i32> = (0..(b.len() / 4) as i32).map(|k| len + k * rows).collect();
+            b.upload(&v)?;
+        }
         let n = STEP_HDR + self.cap + pos.len();
         if n > STEP_UPLOAD_MAX {
             self.len_dev.upload(&[len])?;

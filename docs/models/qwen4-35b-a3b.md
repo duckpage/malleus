@@ -27,6 +27,7 @@ v0.1.9 loads it and gives the same gates as `main`.
 |---|---|---|---|
 | gfx1150 (Radeon 890M) | yes: 650 tok/s prefill at 128K, 29.5 tok/s serial decode, 38 with one MTP draft | `qwen4-35b-a3b-mls4.malleus` | 1 draft (`MALLEUS_SPEC_DRAFTS=1`, in the run profile). Needs ~21 GB + 33 KB a token of GTT: 256K fits a 48 GB GTT, `MALLEUS_CTX=auto` picks 875 520 tokens on a 96 GB GTT. |
 | gfx1151 (Radeon 8060S) | yes: 1823 tok/s prefill at 128K, 958 at 1M; 58-63 tok/s serial decode, 92-95 with MTP | `qwen4-35b-a3b-mls4.malleus` | `MALLEUS_MOE_W4A4=0` and 2 drafts (both in the run profile). 1M fits a 128 GB machine. An MLS8 variant would fit too and is open (#227). |
+| gfx90c (Radeon Vega, Ryzen 5000U) | yes, on the SIMD kernels (no WMMA): 91 tok/s prefill at 2K, 46 at 32K; 14.2 tok/s decode | `qwen4-35b-a3b-mls4.malleus` | Measured on a Ryzen 7 5825U with 61 GB, engine #305 (a152a3c), chunk 2048: ~30 GiB asked, so 61 GB hosts fit it. MTP is exact but does not pay there (76 ms a committed token against ~70 for a serial step): leave `MALLEUS_MTP` off. `golden` top-1 15/20, argmax 761/903. |
 | CPU | no | — | Malleus has no CPU path for this family. |
 
 ## Quality (gfx1150)
@@ -71,6 +72,10 @@ at 253K on gfx1150, 4/4 at 1M on gfx1151.
 | 256K | not measured | 1633 / 58.4 tok/s, 151 s |
 | 512K | — | 1320 / 57.2 tok/s, 331 s |
 | 1M | not measured (needs a 96 GB GTT) | **958 / 55.0 tok/s, 811 s** |
+
+gfx90c (Ryzen 7 5825U, 61 GB, engine #305 at a152a3c, `--chunk 2048 --decode 16`): pp2048 / tg16 **67.5 / 14.3 tok/s at
+8K and 46.2 / 13.6 at 32K** (prefill 68 %, decode 95 % of 8K); fill 133 s and 602 s. Deeper depths and recall are not
+measured there.
 
 `malleus run --spec N` on a code prompt (160 tokens), same build: gfx1151 62.7 / 83.7 / 91.7 / **95.4** tok/s for
 N = 0/1/2/3, gfx1150 29.5 / **38.2** / 37.3 for N = 0/1/2. The run profile serves 2 drafts on gfx1151 and 1 on

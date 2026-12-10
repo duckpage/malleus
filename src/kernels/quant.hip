@@ -179,6 +179,16 @@ GEMV8_TN(6)
 
 typedef _Float16 q_h2 __attribute__((ext_vector_type(2)));
 
+// fdot2 where the target has it (dot10-insts); two FMAs on one without (gfx90c), the same products in fp32.
+template <typename H2>
+__device__ __forceinline__ float fdot2c(H2 a, H2 b, float c) {
+#if __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+    return fmaf((float)a.y, (float)b.y, fmaf((float)a.x, (float)b.x, c));
+#endif
+}
+
 // MLS4 for up to TT tokens (decode, speculative verify), each weight read once: warp = 4 rows, lane = 32 weights per
 // 1024-wide K chunk (K a multiple of 32: lanes past K idle in the last chunk). The chunk of every token is converted
 // once per block to LDS as fp16 pairs (j, j + 4) of each
@@ -319,7 +329,7 @@ __device__ __forceinline__ void gemv4_one(float* out, const float* xr, const uin
 #pragma unroll
                 for (int p = 0; p < 4; ++p) {
                     const unsigned xp = xw[p];
-                    part[r] = __builtin_amdgcn_fdot2(wh[r][p], __builtin_bit_cast(q_h2, xp), part[r], false);
+                    part[r] = fdot2c(wh[r][p], __builtin_bit_cast(q_h2, xp), part[r]);
                 }
         }
 #pragma unroll
@@ -461,7 +471,7 @@ __device__ __forceinline__ void gemv4_hl(float* out, const float* xr, const uint
                         // bit_cast of a vector element reads element 0: go through a scalar.
                         const unsigned xp = xw[p];
                         part[a][r] =
-                            __builtin_amdgcn_fdot2(wh[r][p], __builtin_bit_cast(q_h2, xp), part[a][r], false);
+                            fdot2c(wh[r][p], __builtin_bit_cast(q_h2, xp), part[a][r]);
                     }
             }
         }
@@ -983,6 +993,8 @@ __device__ __forceinline__ void moe_grp_core(float* out, const float* x, const u
 MOE_GRP_KERNELS(1, 1)
 MOE_GRP_KERNELS(, 6)
 
+// gfx11 matrix cores only: not emitted for a target without them (gfx90c), whose profile never selects it.
+#if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
 // ---------------------------------------------------------------------------------------------------------------------
 // A 16-row WMMA GEMM for the wide dense projections at a decode step and in a speculative verify (t = 1..6).
 //
@@ -1158,3 +1170,4 @@ extern "C" __global__ void __launch_bounds__(256) repack_mls4_d16(uint8_t* q16, 
             *(const uint4*)(q + (size_t)(nt * 16 + r) * (K / 2) + (size_t)c * 16);
     }
 }
+#endif
