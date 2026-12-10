@@ -1,7 +1,7 @@
 //! Ling-3.0-flash: the Kimi Delta Attention and MLA mixers.
 
 use anyhow::{Context, Result, bail, ensure};
-use malleus_hip::{Arg, DeviceBuffer, Stream};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 use serde_json::Value;
 
 use crate::config::{Config, MixerKind, MlaConfig, Swiglu};

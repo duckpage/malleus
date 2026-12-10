@@ -2,8 +2,8 @@
 //! hyper-connections/PLE around them. The per-family mixers come from `qwen35` and `ling3`.
 
 use anyhow::{Context, Result, bail};
+use malleus_device::{DeviceBuffer, Stream};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{DeviceBuffer, Stream};
 
 use crate::config::{Config, Family, MixerKind, MoeConfig};
 use crate::qwen4exp::{Hc, Indexer, Ple, load_hc};
@@ -237,8 +237,14 @@ pub(crate) fn load_moe(
             DType::Mls2 => (k / 4, g * 2),
             d => bail!("{d:?} is not a weight format for the stacked experts"),
         };
-        let mut q = DeviceBuffer::alloc(rows * qb)?;
-        let mut sc = DeviceBuffer::alloc(rows * sb)?;
+        // Placed after the first (routed) part, the bulk of the stack: on the CPU it is then mapped from the file.
+        let (first, first_row) = (&parts[0].0, parts[0].2);
+        let (fq, fs) = match int8 {
+            true => (format!("{first}.prefill"), format!("{first}.prefill.scales")),
+            false => (first.clone(), format!("{first}.scales")),
+        };
+        let mut q = Uploader::alloc_from(src, &fq, 0, rows * qb, first_row * qb)?;
+        let mut sc = Uploader::alloc_from(src, &fs, 0, rows * sb, first_row * sb)?;
         for (name, n, row) in parts {
             if int8 {
                 let pn = format!("{name}.prefill");

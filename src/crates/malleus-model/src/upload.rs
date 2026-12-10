@@ -2,8 +2,8 @@
 //! `Linear` (decode weights and, when the file carries it, the MLS8 prefill copy).
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{DeviceBuffer, PinnedBuffer};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{DeviceBuffer, PinnedBuffer};
 
 use crate::weights::{Linear, Weights};
 
@@ -43,6 +43,27 @@ impl Uploader {
         })
     }
 
+    /// A buffer of `bytes` that byte `from` of tensor `name` will fill at offset `at`: on the CPU it is placed so
+    /// that range can be mapped from the file (`copy_range`), elsewhere it is a plain allocation.
+    #[track_caller]
+    pub(crate) fn alloc_from(
+        src: &dyn TensorSource,
+        name: &str,
+        from: usize,
+        bytes: usize,
+        at: usize,
+    ) -> Result<DeviceBuffer> {
+        // `MALLEUS_CPU_MAP=0` keeps a private copy: a dense model larger than the page cache can hold rereads its
+        // weights from the file on every token when mapped (qwen38-27b, 17.5 GB, on a 32 GB box: 75 s -> 262 s).
+        if crate::memplan::cpu_maps_weights()
+            && let Some(tf) = src.open_tensor(name)
+            && let Some((_, file_off, _)) = tf.range(from, 0)
+        {
+            return Ok(DeviceBuffer::alloc_phased(bytes, at, file_off)?);
+        }
+        Ok(DeviceBuffer::alloc(bytes)?)
+    }
+
     pub(crate) fn tensor(&mut self, src: &dyn TensorSource, name: &str, shape: &[usize]) -> Result<DeviceBuffer> {
         self.typed(src, name, DType::BF16, shape)
     }
@@ -59,7 +80,7 @@ impl Uploader {
         let flat: Vec<usize> = info.shape.iter().copied().filter(|&d| d != 1).collect();
         let want: Vec<usize> = shape.iter().copied().filter(|&d| d != 1).collect();
         ensure!(flat == want, "{name}: shape {:?}, expected {:?}", info.shape, shape);
-        let mut buf = DeviceBuffer::alloc(info.size)?;
+        let mut buf = Self::alloc_from(src, name, 0, info.size, 0)?;
         self.copy(src, name, info.size, &mut buf, 0)?;
         Ok(buf)
     }
@@ -110,6 +131,16 @@ impl Uploader {
         buf: &mut DeviceBuffer,
         at: usize,
     ) -> Result<()> {
+        // The CPU maps the file's pages instead of copying them when the buffer was placed for it (`alloc_from`):
+        // the weights are then page cache, read back from the file under memory pressure instead of swapped.
+        if malleus_device::active() == malleus_device::Kind::Cpu
+            && let Some(tf) = src.open_tensor(name)
+            && let Some((f, file_off, _)) = tf.range(from, size)
+            && buf.map_file(at, f, file_off, size)?
+        {
+            self.bytes += size;
+            return Ok(());
+        }
         let mut off = 0;
         while off < size {
             let n = Self::CHUNK.min(size - off);
@@ -208,13 +239,13 @@ impl Uploader {
             DType::Mls8 => (k, Some(4)),
             d => bail!("{wn}: a window of rows of a {d:?} matrix is not supported"),
         };
-        let mut codes = DeviceBuffer::alloc(n * row_bytes)?;
+        let mut codes = Self::alloc_from(src, &wn, row0 * row_bytes, n * row_bytes, 0)?;
         self.copy_range(src, &wn, row0 * row_bytes, n * row_bytes, &mut codes, 0)?;
         let w = match (info.dtype, scale_row) {
             (DType::BF16, _) => Weights::Bf16(codes),
             (dt, Some(sr)) => {
-                let mut s = DeviceBuffer::alloc(n * sr)?;
                 let sn = format!("{wn}.scales");
+                let mut s = Self::alloc_from(src, &sn, row0 * sr, n * sr, 0)?;
                 self.copy_range(src, &sn, row0 * sr, n * sr, &mut s, 0)?;
                 match dt {
                     DType::Mls1 => Weights::Mls1 { q: codes, sc: s },

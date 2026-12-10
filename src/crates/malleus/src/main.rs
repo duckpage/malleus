@@ -35,6 +35,13 @@ struct Cli {
     /// `serve`/`run` load from it. Default: `$MALLEUS_MODELS_DIR`, else `$XDG_DATA_HOME/malleus/models`.
     #[arg(long, global = true, value_name = "DIR")]
     dir: Option<PathBuf>,
+    /// Backend: `cpu`, `hip` or `hip:N`. Default: `$MALLEUS_DEVICE`, else the build's default.
+    #[arg(long, global = true, value_name = "DEVICE")]
+    device: Option<String>,
+    /// Debug: on the CPU, log every kernel launch once and keep going when one has no CPU implementation. The output
+    /// of such a run is meaningless; the list of names, in launch order, is the point.
+    #[arg(long, global = true)]
+    trace_kernels: bool,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -87,7 +94,7 @@ enum Cmd {
     },
     /// Delete the partial downloads an interrupted `pull` left behind
     Prune,
-    /// List HIP devices
+    /// List the devices the backend has: `cpu`, or the GPUs
     Devices,
     /// Per-position perplexity, top-1 agreement and KL against scripts/eval_ref.py
     Eval {
@@ -607,6 +614,13 @@ fn plan_usage(
     let mtp = std::env::var("MALLEUS_MTP").map_or(true, |v| v != "0");
     let sessions = malleus_model::memplan::sessions();
     let per_slot = (ctx / sessions).max(1);
+    // Mapped from the file (the CPU), the weights are page cache: they compete with the tables' cache, not with the
+    // sessions, and the kernel drops and rereads them under pressure instead of failing an allocation.
+    let weights = if malleus_model::memplan::cpu_maps_weights() {
+        0
+    } else {
+        weights
+    };
     malleus_model::memplan::Usage {
         weights,
         // Without a single known GPU the plan keeps the V row copy: the larger of the two sessions.
@@ -804,11 +818,11 @@ fn load_model(path: &Path) -> Result<Model> {
         m.weight_bytes as f64 / 1e9,
         t0.elapsed().as_secs_f64()
     );
-    let (free, total) = malleus_hip::mem_get_info().unwrap_or((0, 0));
+    let (free, total) = malleus_device::mem_get_info().unwrap_or((0, 0));
     eprintln!(
         "memory: {:.1} GB live on the device (peak {:.1}), GTT {:.1} GB free of {:.1}",
-        malleus_hip::device_bytes_live() as f64 / 1e9,
-        malleus_hip::device_bytes_peak() as f64 / 1e9,
+        malleus_device::device_bytes_live() as f64 / 1e9,
+        malleus_device::device_bytes_peak() as f64 / 1e9,
         free as f64 / 1e9,
         total as f64 / 1e9
     );
@@ -2375,14 +2389,14 @@ fn bench_vision(
     for r in 0..runs.max(1) {
         // The first encode pays the allocations; the time per kernel is the last one's.
         if r + 1 == runs.max(1) {
-            malleus_hip::ktime::section("encode", 1)?;
+            malleus_device::ktime::section("encode", 1)?;
         }
         let t0 = Instant::now();
         merged = Some(v.encode(&m.k, &pre)?.1);
         println!("encode {r}: {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
     }
-    malleus_hip::ktime::section("end", 1)?;
-    malleus_hip::ktime::report(20)?;
+    malleus_device::ktime::section("end", 1)?;
+    malleus_device::ktime::report(20)?;
     let mg = merged.context("no encode")?;
     let mg = mg.download::<f32>(mg.len() / 4)?;
     if let Some(p) = save {
@@ -2404,7 +2418,7 @@ fn bench_vision(
 /// The Qwen vision tower's kernels at 1976 patches (depth 27, hidden 1152, 4304, 16 heads of 72), random data:
 /// the time of each and of one image, scalar against WMMA, and how far apart the two outputs are.
 fn bench_vision_kernels(runs: usize) -> Result<()> {
-    use malleus_hip::{Arg, DeviceBuffer, Stream};
+    use malleus_device::{Arg, DeviceBuffer, Stream};
     let k = Kernels::load(&select_device()?)?;
     let s = Stream::null();
     let runs = runs.max(1);
@@ -2413,7 +2427,7 @@ fn bench_vision_kernels(runs: usize) -> Result<()> {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
     };
-    let timed = |f: &dyn Fn() -> std::result::Result<(), malleus_hip::HipError>| -> Result<f64> {
+    let timed = |f: &dyn Fn() -> std::result::Result<(), malleus_device::DeviceError>| -> Result<f64> {
         f()?;
         s.synchronize()?;
         let t0 = Instant::now();
@@ -2523,7 +2537,7 @@ fn bench_vision_kernels(runs: usize) -> Result<()> {
 }
 
 fn bench_bw(gb: f64) -> Result<()> {
-    use malleus_hip::{Arg, DeviceBuffer, Event, Stream};
+    use malleus_device::{Arg, DeviceBuffer, Event, Stream};
     let arch = select_device()?;
     let k = Kernels::load(&arch)?;
     let bytes = (gb * 1e9) as usize / 16 * 16;
@@ -2769,7 +2783,7 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
     for &n in prompts {
         m.reset_session(&mut sess)?;
         let ids: Vec<u32> = (0..n as u32).map(|i| 1000 + (i * 7919) % 50000).collect();
-        malleus_hip::ktime::section(&format!("pp{n}"), 1)?;
+        malleus_device::ktime::section(&format!("pp{n}"), 1)?;
         let t0 = Instant::now();
         let mut l = vec![];
         let pieces: Vec<&[u32]> = ids.chunks(chunk).collect();
@@ -2783,7 +2797,7 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
         }
         let pp = t0.elapsed().as_secs_f64();
         let mut next = argmax(&l) as u32;
-        malleus_hip::ktime::section(&format!("tg{decode} after pp{n}"), decode)?;
+        malleus_device::ktime::section(&format!("tg{decode} after pp{n}"), decode)?;
         let t1 = Instant::now();
         for _ in 0..decode {
             next = if gpu_argmax {
@@ -2799,7 +2813,7 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
             decode as f64 / tg
         );
         if let Some(v) = verify {
-            malleus_hip::ktime::section(&format!("verify {v} after pp{n}"), decode)?;
+            malleus_device::ktime::section(&format!("verify {v} after pp{n}"), decode)?;
             let toks = vec![next; v];
             let t2 = Instant::now();
             for _ in 0..decode {
@@ -2812,8 +2826,8 @@ fn bench(model: &Path, prompts: &[usize], decode: usize, chunk: usize, verify: O
             );
         }
     }
-    malleus_hip::ktime::section("end", 1)?;
-    malleus_hip::ktime::report(30)?;
+    malleus_device::ktime::section("end", 1)?;
+    malleus_device::ktime::report(30)?;
     Ok(())
 }
 
@@ -2835,7 +2849,7 @@ fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> R
     );
     for &d in depths {
         let (t0, from) = (Instant::now(), len);
-        malleus_hip::ktime::section(&format!("fill to {d}"), 1)?;
+        malleus_device::ktime::section(&format!("fill to {d}"), 1)?;
         while len < d {
             let ids: Vec<u32> = (len..d.min(len + chunk)).map(tok).collect();
             m.forward(&mut sess, &ids, None, 1)?;
@@ -2843,13 +2857,13 @@ fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> R
         }
         let fill = (len - from) as f64 / t0.elapsed().as_secs_f64().max(1e-9);
         let ids: Vec<u32> = (len..len + chunk).map(tok).collect();
-        malleus_hip::ktime::section(&format!("pp{chunk} at {d}"), 1)?;
+        malleus_device::ktime::section(&format!("pp{chunk} at {d}"), 1)?;
         let t1 = Instant::now();
         let l = m.forward(&mut sess, &ids, None, 1)?;
         let pp = chunk as f64 / t1.elapsed().as_secs_f64();
         len += chunk;
         let mut next = argmax(&l) as u32;
-        malleus_hip::ktime::section(&format!("tg{decode} at {d}"), decode)?;
+        malleus_device::ktime::section(&format!("tg{decode} at {d}"), decode)?;
         let t2 = Instant::now();
         for _ in 0..decode {
             next = if gpu_argmax {
@@ -2871,13 +2885,13 @@ fn bench_depth(model: &Path, depths: &[usize], decode: usize, chunk: usize) -> R
             start.elapsed().as_secs_f64()
         );
     }
-    malleus_hip::ktime::section("end", 1)?;
-    malleus_hip::ktime::report(30)?;
+    malleus_device::ktime::section("end", 1)?;
+    malleus_device::ktime::report(30)?;
     Ok(())
 }
 
 fn kernel_test() -> Result<()> {
-    use malleus_hip::{Arg, DeviceBuffer, Stream};
+    use malleus_device::{Arg, DeviceBuffer, Stream};
     let arch = select_device()?;
     let k = Kernels::load(&arch)?;
     let s = Stream::null();
@@ -4017,8 +4031,8 @@ fn kernel_test() -> Result<()> {
 /// The prefill attention: the fp32 tile against the WMMA one on the same rows, then the cache-reading tile against the
 /// last rows of a run that carried the same keys in its own buffers. The WMMA kernels read Q, K and V through fp16, so
 /// the two differ by that rounding and by nothing else.
-fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut() -> f32) -> Result<()> {
-    use malleus_hip::DeviceBuffer;
+fn inkling2_attn_ab(k: &Kernels, s: &malleus_device::Stream, rnd: &mut impl FnMut() -> f32) -> Result<()> {
+    use malleus_device::DeviceBuffer;
     let (heads, nkv, dim, d_rel, extent) = (24usize, 8usize, 128usize, 16usize, 1024usize);
     let verbose = std::env::var_os("MALLEUS_ATTN_AB_VERBOSE").is_some();
     let timed = std::env::var_os("MALLEUS_ATTN_AB_TIME").is_some();
@@ -4029,7 +4043,7 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
     #[allow(clippy::too_many_arguments)]
     fn tile(
         k: &Kernels,
-        s: &malleus_hip::Stream,
+        s: &malleus_device::Stream,
         name: &str,
         out: &DeviceBuffer,
         q: &DeviceBuffer,
@@ -4390,7 +4404,11 @@ fn inkling2_attn_ab(k: &Kernels, s: &malleus_hip::Stream, rnd: &mut impl FnMut()
 }
 
 fn main() -> Result<()> {
+    // One backend per process: `--device cpu|hip[:N]`, else `MALLEUS_DEVICE`, else the build's default (the `hip`
+    // feature). The flag and the variable are read by the same function, so they cannot disagree.
     let cli = Cli::parse();
+    malleus_device::set_trace_kernels(cli.trace_kernels);
+    malleus_device::init_from(cli.device.as_deref())?;
     let dir = cli.dir.as_deref();
     match cli.cmd {
         Cmd::List { json } => models::list(&models::Layout::resolve(dir)?, json)?,
@@ -4402,10 +4420,10 @@ fn main() -> Result<()> {
         Cmd::Verify { model, remote } => models::verify(&models::Layout::resolve(dir)?, model.as_deref(), remote)?,
         Cmd::Prune => models::prune(&models::Layout::resolve(dir)?)?,
         Cmd::Devices => {
-            for d in malleus_hip::devices()? {
+            for d in malleus_device::devices()? {
                 println!("{} {} {}", d.index, d.arch, d.name);
             }
-            let (f, t) = malleus_hip::mem_info()?;
+            let (f, t) = malleus_device::mem_info()?;
             println!("memory: {:.1} GB free / {:.1} GB", f as f64 / 1e9, t as f64 / 1e9);
         }
         Cmd::BenchBw { gb } => bench_bw(gb)?,

@@ -756,8 +756,8 @@ dependencies = [
  "malleus-api",
  "malleus-chat",
  "malleus-convert",
+ "malleus-device",
  "malleus-gguf",
- "malleus-hip",
  "malleus-model",
  "malleus-sched",
  "serde",
@@ -806,6 +806,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "malleus-device"
+version = "0.1.1"
+dependencies = [
+ "half",
+ "malleus-gguf",
+ "malleus-hip",
+ "rayon",
+]
+
+[[package]]
 name = "malleus-gguf"
 version = "0.1.1"
 dependencies = [
@@ -825,8 +835,8 @@ dependencies = [
  "anyhow",
  "half",
  "image",
+ "malleus-device",
  "malleus-gguf",
- "malleus-hip",
  "rayon",
  "serde",
  "serde_json",
@@ -837,7 +847,7 @@ name = "malleus-sched"
 version = "0.1.1"
 dependencies = [
  "anyhow",
- "malleus-hip",
+ "malleus-device",
  "malleus-model",
  "serde_json",
  "tokio",

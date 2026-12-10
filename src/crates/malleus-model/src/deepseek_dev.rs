@@ -27,8 +27,8 @@
 //! input, a cosine per stage.
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 use malleus_gguf::TensorSource;
-use malleus_hip::{Arg, DeviceBuffer, Stream};
 
 use crate::config::Config;
 use crate::engine::{Act, Model};

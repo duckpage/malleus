@@ -1,7 +1,7 @@
 # Qwen4-35B-A3B
 
-**Hardware:** gfx1150 and gfx1151 (the gates need `MALLEUS_MOE_W4A4=0` on gfx1151; 1M measured on gfx1151); not the
-CPU. **Quantization:** MLS4 with GPTQ on 490/520 tensors, the hyper-connection mixers MLS4 in decode (calibrated) with
+**Hardware:** gfx1150 and gfx1151 (the gates need `MALLEUS_MOE_W4A4=0` on gfx1151; 1M measured on gfx1151); the
+CPU decodes it (aarch64, see Platforms). **Quantization:** MLS4 with GPTQ on 490/520 tensors, the hyper-connection mixers MLS4 in decode (calibrated) with
 an MLS8 copy for the prefill.
 
 The newest GPU model and the first `qwen4_moe` checkpoint Malleus carries. It is the Qwen3.8-Flash-Next graph at a
@@ -28,7 +28,7 @@ v0.1.9 loads it and gives the same gates as `main`.
 | gfx1150 (Radeon 890M) | yes: 650 tok/s prefill at 128K, 29.5 tok/s serial decode, 38 with one MTP draft | `qwen4-35b-a3b-mls4.malleus` | 1 draft (`MALLEUS_SPEC_DRAFTS=1`, in the run profile). Needs ~21 GB + 33 KB a token of GTT: 256K fits a 48 GB GTT, `MALLEUS_CTX=auto` picks 875 520 tokens on a 96 GB GTT. |
 | gfx1151 (Radeon 8060S) | yes: 1823 tok/s prefill at 128K, 958 at 1M; 58-63 tok/s serial decode, 92-95 with MTP | `qwen4-35b-a3b-mls4.malleus` | `MALLEUS_MOE_W4A4=0` and 2 drafts (both in the run profile). 1M fits a 128 GB machine. An MLS8 variant would fit too and is open (#227). |
 | gfx90c (Radeon Vega, Ryzen 5000U) | yes, on the SIMD kernels (no WMMA): 91 tok/s prefill at 2K, 46 at 32K; 14.2 tok/s decode | `qwen4-35b-a3b-mls4.malleus` | Measured on a Ryzen 7 5825U with 61 GB, engine #305 (a152a3c), chunk 2048: ~30 GiB asked, so 61 GB hosts fit it. MTP is exact but does not pay there (76 ms a committed token against ~70 for a serial step): leave `MALLEUS_MTP` off. `golden` top-1 15/20, argmax 761/903. |
-| CPU | no | — | Malleus has no CPU path for this family. |
+| CPU (aarch64) | yes, decode only: 1.5 tok/s decode, prompt at ~2.5 tok/s | `qwen4-35b-a3b-mls4.malleus` | `--device cpu` on a build with `--no-default-features --features cpu`. Measured on a Snapdragon 8cx Gen 3 (4x Cortex-X1C + 4x A78C, 32 GB, no GPU), 8 threads: the weights are mapped from the file (`MALLEUS_CPU_MAP`, default on), so the 21 GB load leaves the RAM free; the prompt goes through in pieces of 6 tokens (no CPU GEMM yet). `golden --decode` 758/903 (83.94 %), top-1 16/20, worst KL 1.43: within the gfx1150 band. No image path, no sparse selection past the indexer budget yet. |
 
 ## Quality (gfx1150)
 

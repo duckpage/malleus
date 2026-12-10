@@ -1,8 +1,8 @@
 use crate::image_pre::Preprocessed;
 use crate::kernels::Kernels;
 use anyhow::{Context, Result, ensure};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 use malleus_gguf::{DType, TensorSource};
-use malleus_hip::{Arg, DeviceBuffer, Stream};
 use serde_json::Value;
 
 #[derive(Clone, Debug)]

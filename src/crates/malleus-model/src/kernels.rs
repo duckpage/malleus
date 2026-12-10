@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, bail};
-use malleus_hip::{Kernel, Module};
+use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{Kernel, Kind, Module};
 use std::collections::HashMap;
 
 include!(concat!(env!("OUT_DIR"), "/kernels.rs"));
@@ -9,7 +9,8 @@ pub const SUPPORTED_ARCHS: &[&str] = &["gfx90c", "gfx1150", "gfx1151"];
 /// Whether `arch` has the gfx11 matrix cores every WMMA kernel needs. A target without them (gfx90c) is built
 /// without those kernels (build.rs, `__has_builtin` guards) and its profile takes the SIMD paths.
 pub fn matrix_cores(arch: &str) -> bool {
-    arch != "gfx90c"
+    // The CPU has no WMMA either: its GEMMs are the GEMV arithmetic over T rows, never the int8 tiles.
+    arch != "gfx90c" && arch != "cpu"
 }
 
 const KERNEL_NAMES: &[(&str, &[&str])] = &[
@@ -367,6 +368,22 @@ pub struct Kernels {
 impl Kernels {
     pub fn load(arch: &str) -> Result<Self> {
         let mut map = HashMap::new();
+        // On the CPU there is no code object per arch: the functions are the dispatcher's, and a kernel that has
+        // no implementation yet is not registered (launching it then fails naming it, instead of at load time).
+        if malleus_device::active() == Kind::Cpu {
+            let m = Module::load(&[])?;
+            for (_, names) in KERNEL_NAMES {
+                for n in *names {
+                    if malleus_device::has_kernel(n) || malleus_device::trace_kernels() {
+                        map.insert(*n, m.function(n)?);
+                    }
+                }
+            }
+            return Ok(Kernels {
+                arch: "cpu".to_string(),
+                map,
+            });
+        }
         for (module, names) in KERNEL_NAMES {
             let Some(obj) = KERNEL_OBJECTS.iter().find(|(a, m, _)| *a == arch && m == module) else {
                 // A target without matrix cores is built without some modules; any other missing one is a build bug.
@@ -401,16 +418,33 @@ impl Kernels {
     }
 }
 
-/// Picks the single supported GPU visible to the process and makes it current.
+/// Picks the active backend's device and returns its arch: `cpu`, or the one supported GPU visible to the process
+/// (`hip:N` when one was named). The CPU has no arch and must not go through `SUPPORTED_ARCHS`.
 pub fn select_device() -> Result<String> {
-    let devs = malleus_hip::devices().context("HIP init failed: check /dev/kfd and the render node")?;
+    if malleus_device::active() == Kind::Cpu {
+        return Ok("cpu".to_string());
+    }
+    let devs = malleus_device::devices().context("HIP init failed: check /dev/kfd and the render node")?;
+    if let Some(i) = malleus_device::requested_index() {
+        let d = devs
+            .iter()
+            .find(|d| d.index == i)
+            .with_context(|| format!("device hip:{i} does not exist among {}", devs.len()))?;
+        ensure!(
+            SUPPORTED_ARCHS.contains(&d.arch.as_str()),
+            "device hip:{i} is {}, not one of {SUPPORTED_ARCHS:?}",
+            d.arch
+        );
+        malleus_device::set_device(i)?;
+        return Ok(d.arch.clone());
+    }
     let ok: Vec<_> = devs
         .iter()
         .filter(|d| SUPPORTED_ARCHS.contains(&d.arch.as_str()))
         .collect();
     match ok.as_slice() {
         [d] => {
-            malleus_hip::set_device(d.index)?;
+            malleus_device::set_device(d.index)?;
             Ok(d.arch.clone())
         }
         [] => bail!(

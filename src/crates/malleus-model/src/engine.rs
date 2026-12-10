@@ -1,8 +1,8 @@
 //! The shared graph: one `Model` that loads a checkpoint of any family and runs it.
 
 use anyhow::{Context, Result, bail, ensure};
+use malleus_device::{Arg, DeviceBuffer, Stream};
 use malleus_gguf::TensorSource;
-use malleus_hip::{Arg, DeviceBuffer, Stream};
 
 use crate::config::*;
 use crate::kernels::Kernels;
@@ -2088,6 +2088,28 @@ impl Model {
         n_logits: usize,
         inserts: &[(usize, &DeviceBuffer)],
     ) -> Result<Vec<f32>> {
+        // The CPU backend carries the decode kernels (up to GEMV_MAX_T rows, the width of a speculative verify) and
+        // none of the prefill GEMMs: a longer input goes through in pieces of that width, whoever the caller is.
+        if malleus_device::active() == malleus_device::Kind::Cpu && tokens.len() > GEMV_MAX_T && self.inkling2.is_none()
+        {
+            ensure!(
+                inserts.is_empty(),
+                "the CPU backend runs a prompt in pieces of {GEMV_MAX_T} tokens and has no image path yet"
+            );
+            let n = tokens.len();
+            let first = n - n_logits.min(n);
+            let mut out = Vec::new();
+            for start in (0..n).step_by(GEMV_MAX_T) {
+                let end = (start + GEMV_MAX_T).min(n);
+                let want = end.saturating_sub(first.max(start));
+                let pos = positions.map(|p| &p[start..end]);
+                let l = self.forward_mm(sess, &tokens[start..end], pos, want.max(1), &[])?;
+                if want > 0 {
+                    out.extend(l);
+                }
+            }
+            return Ok(out);
+        }
         // Inkling-2's release graph is the looped forward in `crate::inkling2`, not the generic stack: the
         // generic path's layer/state bookkeeping does not describe its 48 KV slots.
         if self.inkling2.is_some() {
@@ -3751,7 +3773,7 @@ impl Model {
             if dump.is_some() {
                 // The residual with the mixer added and the FFN not yet: the delta to the dump at the end of the
                 // layer is the FFN output, which is what the reference's `moe` has to match.
-                dump_buf(&format!("L{:02}_preffn_t{}", ai + di - 1, t), res, t * c.hidden)?;
+                dump_buf(&format!("L{layer_index:02}_preffn_t{t}"), res, t * c.hidden)?;
                 dump_buf(&format!("X{layer_index:02}_mo_t{t}"), res, t * c.hidden)?;
             }
             if let (Some(hcw), Some(hs)) = (&layer.hc, &sc.hc) {
@@ -3775,7 +3797,7 @@ impl Model {
                         .iter()
                         .flat_map(|&x| f32::from_bits(u32::from(x) << 16).to_le_bytes())
                         .collect();
-                    std::fs::write(std::path::Path::new(dir).join(format!("L{}.f32", ai + di - 1)), bytes)?;
+                    std::fs::write(std::path::Path::new(dir).join(format!("L{layer_index}.f32")), bytes)?;
                 }
                 continue;
             }
@@ -3802,7 +3824,7 @@ impl Model {
                 let v: Vec<f32> = sc.x.download(t * c.hidden)?;
                 let bytes: Vec<u8> = v.iter().flat_map(|x| x.to_le_bytes()).collect();
                 std::fs::write(
-                    std::path::Path::new(dir).join(format!("L{:02}_t{}.f32", ai + di - 1, t)),
+                    std::path::Path::new(dir).join(format!("L{layer_index:02}_t{t}.f32")),
                     bytes,
                 )?;
             }
