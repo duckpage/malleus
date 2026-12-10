@@ -15,6 +15,18 @@ fn only() -> std::sync::MutexGuard<'static, ()> {
     LEDGER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The tolerance of an MLS4 row against its f32 definition when the CPU runs it in W4A8 (#310): every activation
+/// moves by at most half its group's int8 step, so the dot moves by at most `sum_g step_g / 2 * sum |w|` over the
+/// group. With `MALLEUS_CPU_A8=0` the bound still holds.
+fn a8_tol(ws: &[f64], xs: &[f64]) -> f64 {
+    let mut tol = 1e-3;
+    for (wg, xg) in ws.chunks(128).zip(xs.chunks(128)) {
+        let amax = xg.iter().fold(0f64, |m, v| m.max(v.abs()));
+        tol += 0.5 * amax / 127.0 * wg.iter().map(|w| w.abs()).sum::<f64>();
+    }
+    tol
+}
+
 #[test]
 fn buffer_round_trip_and_views_share_the_allocation() {
     cpu();
@@ -222,13 +234,20 @@ fn gemv_mls4_matches_the_definition() {
 
     for row in 0..n {
         let mut want = 0f64;
+        let (mut ws, mut xs) = (vec![0f64; k], vec![0f64; k]);
         for i in 0..k {
             let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
             let scale = if (row + i / 128) % 2 == 0 { 1.0f64 } else { 0.5f64 };
-            want += f64::from((((code << 4) as i8) >> 4) as i32) * scale * f64::from(xr[i]);
+            ws[i] = f64::from((((code << 4) as i8) >> 4) as i32) * scale;
+            xs[i] = f64::from(xr[i]);
+            want += ws[i] * xs[i];
         }
         let err = (f64::from(got[row]) - want).abs();
-        assert!(err < 1e-3, "row {row}: got {} want {want} (err {err})", got[row]);
+        assert!(
+            err < a8_tol(&ws, &xs),
+            "row {row}: got {} want {want} (err {err})",
+            got[row]
+        );
     }
 }
 
@@ -484,15 +503,21 @@ fn gemv_mls4_fused_rotation_matches_the_definition() {
         let rot = rotated_f64(&x, &signs, k);
         for row in 0..n {
             let mut want = 0f64;
+            let (mut ws, mut xs) = (vec![0f64; k], vec![0f64; k]);
             for i in 0..k {
                 let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
                 let scale = if (row + i / 128) % 2 == 0 { 1.0f64 } else { 0.5 };
                 // The staging buffer rounds the rotated activation to fp16.
-                let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
-                want += f64::from((((code << 4) as i8) >> 4) as i32) * scale * xv;
+                xs[i] = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
+                ws[i] = f64::from((((code << 4) as i8) >> 4) as i32) * scale;
+                want += ws[i] * xs[i];
             }
             let err = (f64::from(got[row]) - want).abs();
-            assert!(err < 1e-3, "{name} row {row}: got {} want {want} (err {err})", got[row]);
+            assert!(
+                err < a8_tol(&ws, &xs),
+                "{name} row {row}: got {} want {want} (err {err})",
+                got[row]
+            );
         }
     }
 }
@@ -549,10 +574,12 @@ fn gemv_mls4_merged_maps_the_segments() {
     let rot = rotated_f64(&x, &signs, k);
     for row in 0..n {
         let mut want = 0f64;
+        let (mut ws, mut xs) = (vec![0f64; k], vec![0f64; k]);
         for i in 0..k {
             let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
-            let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
-            want += f64::from((((code << 4) as i8) >> 4) as i32) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
+            xs[i] = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
+            ws[i] = f64::from((((code << 4) as i8) >> 4) as i32) * if row % 2 == 0 { 1.0 } else { 0.5 };
+            want += ws[i] * xs[i];
         }
         let (seg, at) = if row < bounds[0] {
             (0, row)
@@ -564,7 +591,7 @@ fn gemv_mls4_merged_maps_the_segments() {
             (3, row - bounds[2])
         };
         let err = (f64::from(got[seg][at]) - want).abs();
-        assert!(err < 1e-3, "row {row}: got {} want {want}", got[seg][at]);
+        assert!(err < a8_tol(&ws, &xs), "row {row}: got {} want {want}", got[seg][at]);
     }
     let _ = groups;
 }
@@ -1672,13 +1699,15 @@ fn kernels_accept_the_same_buffer_as_input_and_output() {
     let rot = rotated_f64(&x, &signs, k);
     for row in 0..rows {
         let mut want = 0f64;
+        let (mut ws, mut xs) = (vec![0f64; k], vec![0f64; k]);
         for i in 0..k {
             let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
-            let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
-            want += f64::from((((code << 4) as i8) >> 4) as i32) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
+            xs[i] = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
+            ws[i] = f64::from((((code << 4) as i8) >> 4) as i32) * if row % 2 == 0 { 1.0 } else { 0.5 };
+            want += ws[i] * xs[i];
         }
         let err = (f64::from(got[row]) - want).abs();
-        assert!(err < 1e-3, "row {row}: got {} want {want}", got[row]);
+        assert!(err < a8_tol(&ws, &xs), "row {row}: got {} want {want}", got[row]);
     }
     assert_eq!(
         bshared.download::<f32>(1).expect("download"),
@@ -1751,10 +1780,16 @@ fn gemv_mls4_reads_what_the_converter_writes() {
         )
         .expect("launch");
     let got: Vec<f32> = bout.download(n).expect("download");
+    let xs: Vec<f64> = xr.iter().map(|&v| f64::from(v)).collect();
     for row in 0..n {
-        let want: f64 = (0..k).map(|i| deq[row * k + i] * f64::from(xr[i])).sum();
+        let ws = &deq[row * k..(row + 1) * k];
+        let want: f64 = (0..k).map(|i| ws[i] * xs[i]).sum();
         let err = (f64::from(got[row]) - want).abs();
-        assert!(err < 1e-3, "row {row}: got {} want {want} (err {err})", got[row]);
+        assert!(
+            err < a8_tol(ws, &xs),
+            "row {row}: got {} want {want} (err {err})",
+            got[row]
+        );
     }
 }
 

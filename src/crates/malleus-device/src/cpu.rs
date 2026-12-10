@@ -8,7 +8,7 @@ use rayon::prelude::*;
 use std::alloc::{Layout, alloc, dealloc};
 use std::collections::HashMap;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 use crate::{Arg, DeviceError, Result};
 
@@ -547,13 +547,14 @@ fn gemv_mls4(a: &mut Args) -> Result<()> {
     };
     // SAFETY: the output window is live, aligned and sized `t * n` floats.
     let y = unsafe { std::slice::from_raw_parts_mut(y.addr() as *mut f32, t * n) };
+    let acts: Vec<Act> = (0..t).map(|tok| Act::new(&x[tok * k..(tok + 1) * k])).collect();
     pool().install(|| {
         y.par_iter_mut().enumerate().for_each(|(i, out)| {
             let (tok, row) = (i / n, i % n);
-            let acc = row_mls4(
+            let acc = dot_mls4(
                 &w[row * (k / 2)..row * (k / 2) + k / 2],
                 &s[row * groups..(row + 1) * groups],
-                &x[tok * k..(tok + 1) * k],
+                &acts[tok],
                 k,
                 groups,
             );
@@ -637,6 +638,113 @@ fn row_mls4(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usize) -> f
     {
         row_mls4_scalar(rowq, rowsc, x, k, groups)
     }
+}
+
+/// W4A8 on the CPU (#310): `MALLEUS_CPU_A8=0` keeps the f32 activations of the GPU decode, for an A/B.
+fn a8() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("MALLEUS_CPU_A8").map_or(true, |v| v != "0"));
+    *ON
+}
+
+/// One activation row as the MLS4 dot reads it: int8 per 128-group with one f32 scale (W4A8), each 32-wide chunk
+/// stored as its 16 even then 16 odd elements so they line up with the low and high nibbles of 16 code bytes.
+/// Built once per row and call, outside the parallel loop. `K` not a multiple of 128 keeps the f32 row.
+pub(crate) struct Act {
+    x: Vec<f32>,
+    q: Vec<i8>,
+    s: Vec<f32>,
+}
+
+impl Act {
+    pub(crate) fn new(x: &[f32]) -> Self {
+        if !a8() || x.is_empty() || !x.len().is_multiple_of(128) {
+            return Act {
+                x: x.to_vec(),
+                q: Vec::new(),
+                s: Vec::new(),
+            };
+        }
+        let groups = x.len() / 128;
+        let mut q = vec![0i8; x.len()];
+        let mut s = vec![0f32; groups];
+        for g in 0..groups {
+            let xs = &x[g * 128..(g + 1) * 128];
+            let amax = xs.iter().fold(0f32, |m, v| m.max(v.abs()));
+            let inv = if amax > 0.0 { 127.0 / amax } else { 0.0 };
+            s[g] = amax / 127.0;
+            for c in 0..4 {
+                for j in 0..16 {
+                    let qv = |v: f32| (v * inv).round().clamp(-127.0, 127.0) as i8;
+                    q[g * 128 + c * 32 + j] = qv(xs[c * 32 + 2 * j]);
+                    q[g * 128 + c * 32 + 16 + j] = qv(xs[c * 32 + 2 * j + 1]);
+                }
+            }
+        }
+        Act { x: Vec::new(), q, s }
+    }
+}
+
+/// `sum_k level(k) * scale(k/128) * x[k]` over one MLS4 row, in W4A8 when the row was quantized.
+pub(crate) fn dot_mls4(rowq: &[u8], rowsc: &[u16], act: &Act, k: usize, groups: usize) -> f32 {
+    if act.q.is_empty() {
+        return row_mls4(rowq, rowsc, &act.x, k, groups);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if *DOTPROD {
+        // SAFETY: the CPU has the dot-product extension (checked at run time); the row holds `groups` full groups
+        // of 64 code bytes and the activation `groups * 128` codes.
+        return unsafe { row_mls4_q8_sdot(rowq, rowsc, &act.q, &act.s, groups) };
+    }
+    row_mls4_q8_scalar(rowq, rowsc, &act.q, &act.s, groups)
+}
+
+#[cfg(target_arch = "aarch64")]
+static DOTPROD: LazyLock<bool> = LazyLock::new(|| std::arch::is_aarch64_feature_detected!("dotprod"));
+
+/// The integer definition of the W4A8 dot: exact int32 sums per group, then one f32 multiply-add per group in
+/// group order, so the `sdot` form gives the same bits.
+fn row_mls4_q8_scalar(rowq: &[u8], rowsc: &[u16], q: &[i8], s: &[f32], groups: usize) -> f32 {
+    let mut total = 0f32;
+    for g in 0..groups {
+        let mut isum = 0i32;
+        for c in 0..4 {
+            for j in 0..16 {
+                let b = rowq[g * 64 + c * 16 + j];
+                let lo = i32::from(mls4_level(b, 0));
+                let hi = i32::from(mls4_level(b, 1));
+                isum += lo * i32::from(q[g * 128 + c * 32 + j]) + hi * i32::from(q[g * 128 + c * 32 + 16 + j]);
+            }
+        }
+        total += isum as f32 * (s[g] * f16_bits(rowsc[g]));
+    }
+    total
+}
+
+/// [`row_mls4_q8_scalar`] on `sdot`: per 16 code bytes, the low nibbles against the 16 even activations and the
+/// high nibbles against the 16 odd ones, two instructions for 32 weights.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn row_mls4_q8_sdot(rowq: &[u8], rowsc: &[u16], q: &[i8], s: &[f32], groups: usize) -> f32 {
+    use std::arch::aarch64::*;
+    let mut total = 0f32;
+    for (g, (&sx, &sw)) in s.iter().zip(rowsc).enumerate().take(groups) {
+        // SAFETY: group `g` holds 64 code bytes and 128 activations (checked by the caller's sizes).
+        unsafe {
+            let qp = rowq.as_ptr().add(g * 64);
+            let xp = q.as_ptr().add(g * 128);
+            let mut acc = vdupq_n_s32(0);
+            for c in 0..4 {
+                let b = vld1q_u8(qp.add(c * 16));
+                // Two's-complement nibbles: shift the low one to the top and back arithmetically.
+                let lo = vshrq_n_s8::<4>(vreinterpretq_s8_u8(vshlq_n_u8::<4>(b)));
+                let hi = vshrq_n_s8::<4>(vreinterpretq_s8_u8(b));
+                acc = vdotq_s32(acc, lo, vld1q_s8(xp.add(c * 32)));
+                acc = vdotq_s32(acc, hi, vld1q_s8(xp.add(c * 32 + 16)));
+            }
+            total += vaddvq_s32(acc) as f32 * (sx * f16_bits(sw));
+        }
+    }
+    total
 }
 
 /// The scalar four-lane form: the definition the NEON path has to reproduce.
@@ -997,9 +1105,10 @@ fn gemv_mls4_l1(a: &mut Args) -> Result<()> {
             std::slice::from_raw_parts_mut(y.addr() as *mut f32, n),
         )
     };
+    let x = Act::new(&x);
     pool().install(|| {
         y.par_iter_mut().enumerate().for_each(|(row, out)| {
-            let v = row_mls4(
+            let v = dot_mls4(
                 &w[row * (k / 2)..(row + 1) * (k / 2)],
                 &s[row * (k / 128)..(row + 1) * (k / 128)],
                 &x,
@@ -1076,11 +1185,12 @@ fn gemv_mls4_m1(a: &mut Args) -> Result<()> {
         y3.as_ref()
             .map(|b| unsafe { std::slice::from_raw_parts_mut(b.addr() as *mut f32, b.len() / 4) }),
     ];
+    let x = Act::new(&x);
     let vals: Vec<f32> = pool().install(|| {
         (0..n)
             .into_par_iter()
             .map(|row| {
-                row_mls4(
+                dot_mls4(
                     &w[row * (k / 2)..(row + 1) * (k / 2)],
                     &s[row * (k / 128)..(row + 1) * (k / 128)],
                     &x,
@@ -1124,22 +1234,41 @@ fn gemm_bf16(a: &mut Args) -> Result<()> {
     let ov = window(out, t * n * 4, "kernel `gemm_bf16`, argument 0 (out)")?;
     // SAFETY: every window is live and sized for the loops below.
     let (xv, wv, ov) = unsafe { (xv.as_slice(), wv.as_slice(), ov.as_mut_slice()) };
-    for tt in 0..t {
-        let row = &mut ov[tt * n * 4..(tt + 1) * n * 4];
-        pool().install(|| {
-            row.par_chunks_mut(4).enumerate().for_each(|(nn, slot)| {
-                let mut s = 0f32;
-                for kk in 0..k {
-                    s += le_f32(xv, tt * k + kk) * bf16_val(le_u16(wv, nn * k + kk));
+    // The input rows as f32 once, the weights widened from bf16 per row; eight partial sums so the loop
+    // vectorizes (the order of the sum is not the serial one, a float rounding difference).
+    let xs: Vec<f32> = (0..t * k).map(|i| le_f32(xv, i)).collect();
+    let vals: Vec<f32> = pool().install(|| {
+        (0..t * n)
+            .into_par_iter()
+            .with_min_len(8)
+            .map(|idx| {
+                let (tt, nn) = (idx / n, idx % n);
+                let x = &xs[tt * k..(tt + 1) * k];
+                let w = &wv[nn * k * 2..(nn + 1) * k * 2];
+                let mut acc = [0f32; 8];
+                let full = k / 8 * 8;
+                for c in (0..full).step_by(8) {
+                    for l in 0..8 {
+                        let bits = u16::from_le_bytes([w[(c + l) * 2], w[(c + l) * 2 + 1]]);
+                        acc[l] += x[c + l] * bf16_val(bits);
+                    }
                 }
-                let v = if acc != 0 {
-                    f32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]) + s
-                } else {
-                    s
-                };
-                slot.copy_from_slice(&v.to_le_bytes());
-            });
-        });
+                let mut s: f32 = acc.iter().sum();
+                for kk in full..k {
+                    s += x[kk] * bf16_val(u16::from_le_bytes([w[kk * 2], w[kk * 2 + 1]]));
+                }
+                s
+            })
+            .collect()
+    });
+    for (idx, v) in vals.into_iter().enumerate() {
+        let slot = &mut ov[idx * 4..idx * 4 + 4];
+        let v = if acc != 0 {
+            f32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]) + v
+        } else {
+            v
+        };
+        slot.copy_from_slice(&v.to_le_bytes());
     }
     Ok(())
 }
@@ -1408,48 +1537,57 @@ fn deltanet_scan(a: &mut Args) -> Result<()> {
     // SAFETY: every window is live and sized for the loops below. The state is only read here; the final write
     // opens its own window after this slice is gone.
     let (qv, bv, gv, ov) = unsafe { (qv.as_slice(), bv.as_slice(), gv.as_slice(), ov.as_mut_slice()) };
-    let mut st: Vec<f32> = {
-        let sv = window(state, nv * 128 * 128 * 4, "kernel `deltanet_scan`, argument 4 (state)")?;
-        // SAFETY: the window is live and sized `nv * 128 * 128` floats.
-        let sv = unsafe { sv.as_slice() };
-        (0..nv * 128 * 128).map(|i| le_f32(sv, i)).collect()
-    };
-    for tt in 0..t {
-        for h in 0..nv {
-            let kh = h / (nv / nk);
-            let row = tt * dim;
-            let q: Vec<f32> = (0..128).map(|i| le_f32(qv, row + kh * 128 + i)).collect();
-            let k: Vec<f32> = (0..128).map(|i| le_f32(qv, row + nk * 128 + kh * 128 + i)).collect();
-            let v: Vec<f32> = (0..128).map(|i| le_f32(qv, row + nk * 256 + h * 128 + i)).collect();
-            let e = le_f32(gv, tt * nv + h).exp();
-            let b = le_f32(bv, tt * nv + h);
-            let base = h * 128 * 128;
-            for key in 0..128 {
-                for val in 0..128 {
-                    st[base + key * 128 + val] *= e;
+    let sv = window_f32(state, nv * 128 * 128, "kernel `deltanet_scan`, argument 4 (state)")?;
+    // SAFETY: the state window is live, 4-byte aligned and sized `nv * 128 * 128` floats; the inputs above are
+    // other buffers, read only.
+    let st = unsafe { std::slice::from_raw_parts_mut(sv.addr() as *mut f32, nv * 128 * 128) };
+    // The heads are independent: one task each, the tokens in order inside it. Per element the operations are
+    // those of the serial loop, in the same order, so the result keeps its bits (#310).
+    let outs: Vec<Vec<f32>> = pool().install(|| {
+        st.par_chunks_mut(128 * 128)
+            .enumerate()
+            .map(|(h, sh)| {
+                let kh = h / (nv / nk);
+                let mut o_h = vec![0f32; t * 128];
+                let (mut kv, mut delta, mut o) = ([0f32; 128], [0f32; 128], [0f32; 128]);
+                for tt in 0..t {
+                    let row = tt * dim;
+                    let q: [f32; 128] = std::array::from_fn(|i| le_f32(qv, row + kh * 128 + i));
+                    let k: [f32; 128] = std::array::from_fn(|i| le_f32(qv, row + nk * 128 + kh * 128 + i));
+                    let v: [f32; 128] = std::array::from_fn(|i| le_f32(qv, row + nk * 256 + h * 128 + i));
+                    let e = le_f32(gv, tt * nv + h).exp();
+                    let b = le_f32(bv, tt * nv + h);
+                    kv.fill(0.0);
+                    for key in 0..128 {
+                        let r = &mut sh[key * 128..(key + 1) * 128];
+                        for val in 0..128 {
+                            r[val] *= e;
+                            kv[val] += r[val] * k[key];
+                        }
+                    }
+                    for val in 0..128 {
+                        delta[val] = b * (v[val] - kv[val]);
+                    }
+                    o.fill(0.0);
+                    for key in 0..128 {
+                        let r = &mut sh[key * 128..(key + 1) * 128];
+                        for val in 0..128 {
+                            r[val] = k[key].mul_add(delta[val], r[val]);
+                            o[val] += r[val] * q[key];
+                        }
+                    }
+                    o_h[tt * 128..(tt + 1) * 128].copy_from_slice(&o);
                 }
-            }
+                o_h
+            })
+            .collect()
+    });
+    for (h, o_h) in outs.iter().enumerate() {
+        for tt in 0..t {
             for val in 0..128 {
-                let mut kv = 0f32;
-                for key in 0..128 {
-                    kv += st[base + key * 128 + val] * k[key];
-                }
-                let delta = b * (v[val] - kv);
-                let mut o = 0f32;
-                for key in 0..128 {
-                    let at = base + key * 128 + val;
-                    st[at] = k[key].mul_add(delta, st[at]);
-                    o += st[at] * q[key];
-                }
-                put_f32(ov, tt * nv * 128 + h * 128 + val, o);
+                put_f32(ov, tt * nv * 128 + h * 128 + val, o_h[tt * 128 + val]);
             }
         }
-    }
-    let sm = window(state, nv * 128 * 128 * 4, "kernel `deltanet_scan`, argument 4 (state)")?;
-    // SAFETY: the window is live and sized `nv * 128 * 128` floats.
-    let sm = unsafe { sm.as_mut_slice() };
-    for (i, v) in st.iter().enumerate() {
-        put_f32(sm, i, *v);
     }
     Ok(())
 }
@@ -1853,7 +1991,147 @@ pub fn lookup(name: &str) -> Result<Impl> {
 pub fn launch(name: &str, grid: (u32, u32, u32), args: &[Arg]) -> Result<()> {
     let f = lookup(name)?;
     let mut a = Args::new(name, grid, args);
-    f(&mut a)
+    if !ktime::enabled() {
+        return f(&mut a);
+    }
+    let t0 = std::time::Instant::now();
+    let r = f(&mut a);
+    ktime::record(name, t0, std::time::Instant::now());
+    r
+}
+
+/// `MALLEUS_KTIME=1` on the CPU: the wall time of every launch, and the host time between launches, per section,
+/// in the HIP timer's report format (#310). A launch runs to completion before it returns, so no events are needed.
+pub(crate) mod ktime {
+    use std::collections::BTreeMap;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Instant;
+
+    #[derive(Default, Clone, Copy)]
+    struct Stat {
+        n: u64,
+        busy_ms: f64,
+        gap_ms: f64,
+    }
+
+    struct Section {
+        name: String,
+        steps: usize,
+        kernels: BTreeMap<&'static str, Stat>,
+    }
+
+    struct Timer {
+        prev_end: Option<Instant>,
+        sections: Vec<Section>,
+    }
+
+    static TIMER: LazyLock<Option<Mutex<Timer>>> = LazyLock::new(|| {
+        std::env::var("MALLEUS_KTIME").is_ok_and(|v| v != "0").then(|| {
+            Mutex::new(Timer {
+                prev_end: None,
+                sections: vec![Section {
+                    name: "start".into(),
+                    steps: 1,
+                    kernels: BTreeMap::new(),
+                }],
+            })
+        })
+    });
+
+    fn lock() -> Option<std::sync::MutexGuard<'static, Timer>> {
+        TIMER.as_ref().map(|t| t.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn enabled() -> bool {
+        TIMER.is_some()
+    }
+
+    pub(crate) fn record(name: &str, a: Instant, b: Instant) {
+        let Some(mut t) = lock() else { return };
+        let gap = t
+            .prev_end
+            .map_or(0.0, |p| a.saturating_duration_since(p).as_secs_f64() * 1e3);
+        t.prev_end = Some(b);
+        // The table's names are 'static; a name outside it never launches.
+        let name = super::TABLE
+            .iter()
+            .find(|(n, _, _)| *n == name)
+            .map_or("?", |(n, _, _)| *n);
+        let k = t
+            .sections
+            .last_mut()
+            .expect("a section")
+            .kernels
+            .entry(name)
+            .or_default();
+        k.n += 1;
+        k.busy_ms += (b - a).as_secs_f64() * 1e3;
+        k.gap_ms += gap;
+    }
+
+    pub fn section(name: &str, steps: usize) {
+        let Some(mut t) = lock() else { return };
+        // The time before the first kernel of a section is host work between sections, not a launch gap.
+        t.prev_end = None;
+        t.sections.push(Section {
+            name: name.to_string(),
+            steps: steps.max(1),
+            kernels: BTreeMap::new(),
+        });
+    }
+
+    pub fn report(top: usize) {
+        let Some(t) = lock() else { return };
+        for sec in &t.sections {
+            if sec.kernels.is_empty() {
+                continue;
+            }
+            let per = sec.steps as f64;
+            let (n, busy, gap) = sec.kernels.values().fold((0u64, 0f64, 0f64), |(n, b, g), k| {
+                (n + k.n, b + k.busy_ms, g + k.gap_ms)
+            });
+            println!(
+                "ktime {}: per step {:.1} launches, busy {:.3} ms, gaps {:.3} ms ({:.1} %)",
+                sec.name,
+                n as f64 / per,
+                busy / per,
+                gap / per,
+                100.0 * gap / (busy + gap).max(1e-9)
+            );
+            println!(
+                "  {:<34} {:>8} {:>10} {:>6} {:>9} {:>9}",
+                "kernel", "n/step", "ms/step", "%", "avg us", "gap us"
+            );
+            let mut ks: Vec<_> = sec.kernels.iter().collect();
+            ks.sort_by(|a, b| b.1.busy_ms.total_cmp(&a.1.busy_ms));
+            let mut rest = Stat::default();
+            for (i, (name, k)) in ks.iter().enumerate() {
+                if i >= top {
+                    rest.n += k.n;
+                    rest.busy_ms += k.busy_ms;
+                    continue;
+                }
+                println!(
+                    "  {:<34} {:>8.1} {:>10.3} {:>6.1} {:>9.2} {:>9.2}",
+                    name,
+                    k.n as f64 / per,
+                    k.busy_ms / per,
+                    100.0 * k.busy_ms / busy.max(1e-9),
+                    1e3 * k.busy_ms / k.n as f64,
+                    1e3 * k.gap_ms / k.n as f64
+                );
+            }
+            if rest.n > 0 {
+                println!(
+                    "  {:<34} {:>8.1} {:>10.3} {:>6.1}",
+                    "(other kernels)",
+                    rest.n as f64 / per,
+                    rest.busy_ms / per,
+                    100.0 * rest.busy_ms / busy.max(1e-9)
+                );
+            }
+        }
+    }
 }
 
 /// `void rmsnorm_gated(float* out, const float* x, const float* z, const bf16_t* w, float eps, int sig)`
@@ -1901,4 +2179,66 @@ fn rmsnorm_gated(a: &mut Args) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod a8_tests {
+    use super::*;
+
+    fn data(groups: usize, seed: u64) -> (Vec<u8>, Vec<u16>, Vec<f32>) {
+        let mut st = seed;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u32
+        };
+        let q: Vec<u8> = (0..groups * 64).map(|_| rnd() as u8).collect();
+        let sc: Vec<u16> = (0..groups)
+            .map(|g| half::f16::from_f32(0.01 + g as f32 * 0.003).to_bits())
+            .collect();
+        let x: Vec<f32> = (0..groups * 128)
+            .map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0)
+            .collect();
+        (q, sc, x)
+    }
+
+    /// The W4A8 dot is its integer definition: the quantized activation times the levels, summed exactly.
+    #[test]
+    fn q8_dot_is_the_integer_definition() {
+        let groups = 5;
+        let (q, sc, x) = data(groups, 7);
+        let act = Act::new(&x);
+        assert_eq!(act.q.len(), groups * 128, "W4A8 is the default");
+        let mut want = 0f64;
+        for g in 0..groups {
+            let mut isum = 0i64;
+            for kk in 0..128 {
+                let (c, j) = (kk / 32, kk % 32);
+                // Element `kk` of the group sits in slot (j even: j/2, odd: 16 + j/2) of its 32-wide chunk.
+                let slot = c * 32 + if j % 2 == 0 { j / 2 } else { 16 + j / 2 };
+                let lv = i64::from(mls4_level(q[g * 64 + kk / 2], kk % 2));
+                isum += lv * i64::from(act.q[g * 128 + slot]);
+            }
+            want += isum as f64 * f64::from(act.s[g]) * f64::from(f16_bits(sc[g]));
+        }
+        let got = f64::from(row_mls4_q8_scalar(&q, &sc, &act.q, &act.s, groups));
+        assert!((got - want).abs() < 1e-4 * want.abs().max(1.0), "got {got} want {want}");
+    }
+
+    /// `sdot` and the scalar definition give the same bits.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn sdot_matches_the_scalar_definition_bit_for_bit() {
+        if !*DOTPROD {
+            return;
+        }
+        for seed in 1..20 {
+            let groups = 1 + (seed as usize % 16);
+            let (q, sc, x) = data(groups, seed);
+            let act = Act::new(&x);
+            let a = row_mls4_q8_scalar(&q, &sc, &act.q, &act.s, groups);
+            // SAFETY: dotprod checked above; the slices hold `groups` full groups.
+            let b = unsafe { row_mls4_q8_sdot(&q, &sc, &act.q, &act.s, groups) };
+            assert_eq!(a.to_bits(), b.to_bits(), "seed {seed}");
+        }
+    }
 }
