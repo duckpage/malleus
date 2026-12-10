@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod models;
+mod service;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -44,6 +45,41 @@ struct Cli {
     trace_kernels: bool,
     #[command(subcommand)]
     cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum ServiceCmd {
+    /// Write the unit and its settings file, then enable and start it
+    Install {
+        /// Instance name: the unit is `<name>.service`, its settings `~/.config/malleus/<name>.env`
+        #[arg(long, default_value = "malleus")]
+        name: String,
+        /// Address the API listens on; anything but loopback gets an API key
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        /// Bearer token clients must send (default: none on loopback, a random one otherwise)
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Context in tokens, or `auto` (default: the server's)
+        #[arg(long)]
+        ctx: Option<String>,
+        /// Rewrite the settings file too (it is kept by default, with whatever was edited in it)
+        #[arg(long)]
+        force: bool,
+        /// Enable the unit without starting it
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Stop, disable and remove the unit; the models stay
+    Uninstall {
+        #[arg(long, default_value = "malleus")]
+        name: String,
+        /// Also remove the settings file
+        #[arg(long)]
+        purge: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -263,6 +299,11 @@ enum Cmd {
         model: PathBuf,
         #[arg(long)]
         out: PathBuf,
+    },
+    /// Run `serve` as a systemd user service, without a container: `install` or `uninstall`
+    Service {
+        #[command(subcommand)]
+        action: ServiceCmd,
     },
     /// Exit 0 if the local server answers /health (for container health checks)
     Health {
@@ -4479,6 +4520,27 @@ fn main() -> Result<()> {
         Cmd::DraftInfo { model } => draft_info(&model)?,
         Cmd::DraftVocab { model, out } => draft_vocab(&model, &out)?,
         Cmd::Health { port } => health(port)?,
+        Cmd::Service { action } => match action {
+            ServiceCmd::Install {
+                name,
+                host,
+                port,
+                api_key,
+                ctx,
+                force,
+                no_start,
+            } => service::install(service::Install {
+                name,
+                models_dir: models::Layout::resolve(dir)?.dir().to_path_buf(),
+                host,
+                port,
+                api_key,
+                ctx,
+                force,
+                no_start,
+            })?,
+            ServiceCmd::Uninstall { name, purge } => service::uninstall(&name, purge)?,
+        },
         Cmd::Convert {
             model,
             out,
