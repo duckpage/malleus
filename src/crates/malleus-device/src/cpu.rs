@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use crate::{Arg, DeviceError, Result};
 
+mod q4;
+
 /// One host allocation. Views hold the same `Arc`, so the memory lives until the last window is dropped.
 pub struct Alloc {
     ptr: NonNull<u8>,
@@ -383,6 +385,11 @@ impl<'a> Args<'a> {
     /// the one the HIP signature declares.
     pub fn rows(&self) -> usize {
         self.grid.0 as usize
+    }
+
+    /// The whole launch grid, for a kernel that takes a count from `blockIdx.y` (the expert pairs of `moe_gate_up`).
+    pub fn grid(&self) -> (u32, u32, u32) {
+        self.grid
     }
 
     fn next(&mut self, what: &str) -> Result<Arg> {
@@ -1759,6 +1766,48 @@ fn attention_combine(a: &mut Args) -> Result<()> {
 /// documentation: a test parses `src/kernels/*.hip` and fails when it disagrees, which is the #201 class (three
 /// launches with argument lists from before a kernel changed) made impossible to repeat here.
 const TABLE: &[(&str, usize, Impl)] = &[
+    ("hc_expand_bf", 5, q4::hc_expand_bf),
+    ("hc_bcast_add", 6, q4::hc_bcast_add),
+    ("hc_to_f32", 3, q4::hc_to_f32),
+    ("copy_f32", 3, q4::copy_f32),
+    ("hc_inject", 6, q4::hc_inject),
+    ("hc_norm", 6, q4::hc_norm),
+    ("hc_inject_norm", 8, q4::hc_inject_norm),
+    ("hc_gate", 8, q4::hc_gate),
+    ("hc_gate_w", 8, q4::hc_gate_w),
+    ("hc_mix", 7, q4::hc_mix),
+    ("hc_gate_dec", 9, q4::hc_gate_dec),
+    ("hc_down4_2", 15, q4::hc_down4),
+    ("hc_down4_3", 15, q4::hc_down4),
+    ("hc_down4_4", 15, q4::hc_down4),
+    ("hc_down_fused", 14, q4::hc_down_fused),
+    ("hc_up4", 14, q4::hc_up4),
+    ("hc_up_fused", 17, q4::hc_up_fused),
+    ("ple_gate_norm", 11, q4::ple_gate_norm),
+    ("ple_conv", 9, q4::ple_conv),
+    ("ple_state_save", 5, q4::ple_state_save),
+    ("idx_prep", 12, q4::idx_prep),
+    ("idx_pool", 14, q4::idx_pool),
+    ("idx_tail", 7, q4::idx_tail),
+    ("moe_route_w", 5, q4::moe_route_w),
+    ("moe_gate_up", 9, q4::moe_gate_up),
+    ("moe_act", 5, q4::moe_act),
+    ("moe_down", 10, q4::moe_down),
+    ("gemv_mls4_l2", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_r2", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_m2", 14, q4::gemv_mls4_mt),
+    ("gemv_mls4_l3", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_r3", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_m3", 14, q4::gemv_mls4_mt),
+    ("gemv_mls4_l4", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_r4", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_m4", 14, q4::gemv_mls4_mt),
+    ("gemv_mls4_l5", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_r5", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_m5", 14, q4::gemv_mls4_mt),
+    ("gemv_mls4_l6", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_r6", 9, q4::gemv_mls4_t),
+    ("gemv_mls4_m6", 14, q4::gemv_mls4_mt),
     ("bw_read", 3, bw_read),
     ("bw_copy", 3, bw_copy),
     ("embed_bf16", 4, embed_bf16),

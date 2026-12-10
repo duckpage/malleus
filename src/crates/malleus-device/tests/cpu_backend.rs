@@ -1243,14 +1243,16 @@ fn every_cpu_kernel_has_the_argument_count_of_its_hip_signature() {
         // A declaration may carry `__launch_bounds__(…)` between `void` and the name, so match ` name(`: the
         // `.hip` files declare kernels and do not call them.
         let needle = format!(" {name}(");
-        // `gemv_mls4_l1` and `_m1` come from `GEMV4_HL(1)`: the declaration spells the number as `##TT`. Match the
-        // macro body, since the argument list is the one every instantiation is declared with.
+        // `gemv_mls4_l1` and `_m1` come from `GEMV4_HL(1)`, `hc_down4_2` from `HC_DOWN4(2)`: the declaration spells
+        // the number as a token paste (`##TT`, `##CH`). Match the macro body, since the argument list is the one
+        // every instantiation is declared with.
         let generated = name.trim_end_matches(|c: char| c.is_ascii_digit());
-        let macro_needle = format!(" {generated}##TT(");
+        let macro_needle = format!(" {generated}##");
         let found = if all.contains(&needle) {
             all.find(&needle).map(|at| (at, needle.len()))
         } else if generated.len() < name.len() {
-            all.find(&macro_needle).map(|at| (at, macro_needle.len()))
+            all.find(&macro_needle)
+                .and_then(|at| all[at..].find('(').map(|open| (at, open + 1)))
         } else {
             None
         };
