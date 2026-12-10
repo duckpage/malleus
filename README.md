@@ -38,39 +38,36 @@ The numbers, with the machine and the method, are on each [model page](docs/mode
 
 ## Quick start
 
-Requirements: a Linux host with the `amdgpu` driver, `/dev/kfd` and the GPU render node, and a GTT limit large
-enough for the model.
+Requirements: Linux x86_64 with the `amdgpu` driver (`/dev/kfd` and a render node the user can open), glibc 2.34
+or later (Ubuntu 22.04, Fedora 35 and later), and a GTT limit large enough for the model. No container runtime: the
+release carries the ROCm runtime it was built against.
 
 ```sh
-# build the dev container (Podman or Docker)
-podman build -f deploy/Containerfile --target runtime \
-  --build-arg MALLEUS_GPU_TARGETS="gfx90c;gfx1150;gfx1151" -t malleus:dev .
-
-# convert an upstream bf16 model to a .malleus file: one 4-bit copy, the faster file
-malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4.malleus
-
-# the same with an 8-bit copy of the weights for prompt processing: twice the file, better prompts
-malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4-mls8.malleus --prefill-int8
-
-# run a prompt
-malleus run --model qwen38-27b-mls4.malleus --prompt "Hello!"
-
-# serve every .malleus file in a directory: /v1/models lists them and each request chooses with "model"
-malleus serve --models-dir /models
+# install for this user: ~/.local/lib/malleus/<version>, `malleus` in ~/.local/bin
+curl -fsSL https://raw.githubusercontent.com/duckpage/malleus/main/deploy/install.sh | sh
 
 # fetch a model from the duckpage channel: pinned revision, sha256 checked, resumable
 malleus pull inkling-2-mini-mls4
+
+# run a prompt
+malleus run --model inkling-2-mini-mls4 --prompt "Hello!"
+
+# serve the models directory as a systemd user service on 127.0.0.1:8090
+malleus service install
+malleus health
 ```
 
-The model directory, `pull`/`show`/`verify`/`remove`, the run profile and the API surfaces are in
-[serving](docs/serving.md). A Podman quadlet and a Compose file are in [deploy/](deploy/).
+Everything else, from the service's settings to the API, is in [serving](docs/serving.md). The container image
+(`ghcr.io/duckpage/malleus`) is an optional alternative to the installer:
+[with a container](docs/serving.md#with-a-container). Converting an upstream model is in
+[serving](docs/serving.md#converting-a-model).
 
 ## Documentation
 
 | | |
 |---|---|
 | [Architecture](docs/architecture.md) | formats, kernels, host, security, model families |
-| [Serving](docs/serving.md) | model directory, pull, run profile, API surfaces |
+| [Serving](docs/serving.md) | install, service, container, model directory, pull, convert, run profile, API surfaces |
 | [Environment](docs/environment.md) | every setting, as a flag and as a variable |
 | [Benchmarks](docs/benchmarks.md) | the machines, the noise, the commands that produce the numbers |
 | [Quality gates](docs/quality.md) | the gates that keep the numbers and the output honest |
