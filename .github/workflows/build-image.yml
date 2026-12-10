@@ -15,7 +15,7 @@ permissions:
 env:
   REGISTRY: ghcr.io
   IMAGE: ghcr.io/duckpage/malleus
-  MALLEUS_GPU_TARGETS: gfx1150;gfx1151
+  MALLEUS_GPU_TARGETS: gfx90c;gfx1150;gfx1151
   CACHE_TAG: buildcache
 
 jobs:
