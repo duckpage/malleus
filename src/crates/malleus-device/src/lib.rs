@@ -262,7 +262,21 @@ pub fn device_bytes_peak() -> usize {
     }
 }
 
+/// Whether `MALLEUS_ALLOC_LEDGER` is set: the ledger is a debug table, off (empty, 0, silent) otherwise.
+fn ledger_on() -> bool {
+    std::env::var_os("MALLEUS_ALLOC_LEDGER").is_some()
+}
+
+/// The `MALLEUS_ALLOC_LEDGER` table: per call site on HIP (the backend's own), one total row on the CPU; empty when
+/// the variable is unset, as the callers expect (the Inkling-2 session check only compares when it is on).
 pub fn alloc_ledger() -> Vec<(String, u64, u64)> {
+    #[cfg(feature = "hip")]
+    if active() == Kind::Hip {
+        return malleus_hip::alloc_ledger();
+    }
+    if !ledger_on() {
+        return Vec::new();
+    }
     vec![(
         "total".to_string(),
         device_bytes_live() as u64,
@@ -270,11 +284,26 @@ pub fn alloc_ledger() -> Vec<(String, u64, u64)> {
     )]
 }
 
+/// Total bytes the ledger has recorded, 0 when `MALLEUS_ALLOC_LEDGER` is unset.
 pub fn alloc_ledger_bytes() -> u64 {
+    #[cfg(feature = "hip")]
+    if active() == Kind::Hip {
+        return malleus_hip::alloc_ledger_bytes();
+    }
+    if !ledger_on() {
+        return 0;
+    }
     device_bytes_live() as u64
 }
 
 pub fn print_alloc_ledger(label: &str) {
+    #[cfg(feature = "hip")]
+    if active() == Kind::Hip {
+        return malleus_hip::print_alloc_ledger(label);
+    }
+    if !ledger_on() {
+        return;
+    }
     eprintln!(
         "alloc ledger ({}): {label}: live {:.2} GB, peak {:.2} GB",
         match active() {
@@ -395,6 +424,8 @@ unsafe impl Send for DeviceBuffer {}
 unsafe impl Sync for DeviceBuffer {}
 
 impl DeviceBuffer {
+    // The HIP ledger (`MALLEUS_ALLOC_LEDGER`) records the caller's file and line: the boundary passes it through.
+    #[track_caller]
     pub fn alloc(bytes: usize) -> Result<Self> {
         match active() {
             Kind::Cpu => Ok(DeviceBuffer {
@@ -414,6 +445,8 @@ impl DeviceBuffer {
     /// A buffer meant to be filled from a file: `file_off` is where the bytes that go to `at` sit in the file. On the
     /// CPU the buffer is placed so that the two have the same page phase, which lets [`DeviceBuffer::map_file`] map
     /// the file instead of copying it; on a GPU it is a plain `alloc`.
+    // The HIP ledger (`MALLEUS_ALLOC_LEDGER`) records the caller's file and line: the boundary passes it through.
+    #[track_caller]
     pub fn alloc_phased(bytes: usize, at: usize, file_off: u64) -> Result<Self> {
         match active() {
             Kind::Cpu => {
@@ -440,6 +473,8 @@ impl DeviceBuffer {
         }
     }
 
+    // The HIP ledger (`MALLEUS_ALLOC_LEDGER`) records the caller's file and line: the boundary passes it through.
+    #[track_caller]
     pub fn zeroed(bytes: usize) -> Result<Self> {
         let b = Self::alloc(bytes)?;
         b.memset(0, &Stream::null())?;
@@ -447,6 +482,8 @@ impl DeviceBuffer {
         Ok(b)
     }
 
+    // The HIP ledger (`MALLEUS_ALLOC_LEDGER`) records the caller's file and line: the boundary passes it through.
+    #[track_caller]
     pub fn from_slice<T: Copy>(data: &[T]) -> Result<Self> {
         let mut b = Self::alloc(std::mem::size_of_val(data))?;
         b.upload(data)?;

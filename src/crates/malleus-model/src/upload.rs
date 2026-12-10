@@ -45,6 +45,7 @@ impl Uploader {
 
     /// A buffer of `bytes` that byte `from` of tensor `name` will fill at offset `at`: on the CPU it is placed so
     /// that range can be mapped from the file (`copy_range`), elsewhere it is a plain allocation.
+    #[track_caller]
     pub(crate) fn alloc_from(
         src: &dyn TensorSource,
         name: &str,
