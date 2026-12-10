@@ -27,7 +27,7 @@ across a network mount).
 Per [AGENTS.md](../AGENTS.md), pull onto the big disk and let a release move the one model production needs onto the
 fast one: `pull` inside the production container is not the workflow.
 
-## Without a container
+## Install
 
 `deploy/install.sh` installs a release for the current user: the tarball attached to each GitHub release
 (`malleus-<version>-linux-x86_64.tar.xz`, checked against its `.sha256`) holds the same binary and ROCm libraries as
@@ -49,6 +49,33 @@ file, applied by `systemctl --user restart malleus`. The unit runs while the use
 `malleus service uninstall` stops and removes the unit (`--purge` the env file too); the models stay. `--name`
 installs another instance (`<name>.service`, `<name>.env`, its own `--port`). Neither command touches a unit of
 that name it did not write: on a host where the quadlet already provides `malleus.service`, install refuses.
+
+## With a container
+
+Optional: the image `ghcr.io/duckpage/malleus:<version>` (also `:<major>.<minor>` and `:latest`) carries the same
+binary and libraries as the tarball, built from the same tag. It needs the GPU devices and the models directory:
+
+```sh
+podman run -d --name malleus --device /dev/kfd --device /dev/dri/renderD128 --group-add keep-groups \
+  -v ~/.local/share/malleus/models:/models:ro -e MALLEUS_MODELS_DIR=/models -p 8090:8090 \
+  ghcr.io/duckpage/malleus:latest
+```
+
+Use the render node of your AMD GPU (`ls -l /dev/dri/by-path/`). A Podman quadlet (hardened, read-only, no egress)
+and a Compose file are in [deploy/](../deploy/); the settings are in [environment](environment.md). Building the
+image or the binary from source goes through `scripts/dev.sh` ([AGENTS.md](../AGENTS.md#build)).
+
+## Converting a model
+
+`convert` turns an upstream bf16 safetensors directory into a `.malleus` file:
+
+```sh
+# one 4-bit copy, the faster file
+malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4.malleus
+
+# with an 8-bit copy of the weights for prompt processing: twice the file, better prompts
+malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4-mls8.malleus --prefill-int8
+```
 
 ## Run profile
 
@@ -74,6 +101,3 @@ router shape that model-management clients speak:
 | `POST /models/unload` | `{"model": id}`. Queued behind the request in flight, so a generation is never cut; the entry then reads `unloaded` and the device memory is back. |
 | `GET /models/sse` | The load and unload transitions as server-sent `model_status` frames, from the subscription on. |
 | `POST /models` | A download request: `501`, because the engine serves files converted on disk and makes no outbound connections. |
-
-Use the render node of your AMD GPU (`ls -l /dev/dri/by-path/`). A Podman quadlet and a Compose file are in
-[deploy/](../deploy/). The settings are in [environment](environment.md).
