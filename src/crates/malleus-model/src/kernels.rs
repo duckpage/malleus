@@ -9,7 +9,8 @@ pub const SUPPORTED_ARCHS: &[&str] = &["gfx90c", "gfx1150", "gfx1151"];
 /// Whether `arch` has the gfx11 matrix cores every WMMA kernel needs. A target without them (gfx90c) is built
 /// without those kernels (build.rs, `__has_builtin` guards) and its profile takes the SIMD paths.
 pub fn matrix_cores(arch: &str) -> bool {
-    arch != "gfx90c"
+    // The CPU has no WMMA either: its GEMMs are the GEMV arithmetic over T rows, never the int8 tiles.
+    arch != "gfx90c" && arch != "cpu"
 }
 
 const KERNEL_NAMES: &[(&str, &[&str])] = &[

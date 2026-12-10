@@ -232,35 +232,54 @@ fn gemv_mls4_matches_the_definition() {
     }
 }
 
+/// T tokens through `gemv_mls4` (and `gemm_mls4`, the same CPU function) give, row for row, the single-token
+/// result: the prompt pieces and the MTP head's stream rows go through this path.
 #[test]
-fn gemv_mls4_refuses_a_multi_token_launch() {
+fn gemv_mls4_over_t_tokens_is_t_single_token_launches() {
     cpu();
     let _g = only();
+    let (t, n, k) = (5usize, 6usize, 256usize);
+    let codes: Vec<u8> = (0..n * k / 2).map(|i| ((i * 37 + 11) % 256) as u8).collect();
+    let sc: Vec<u16> = (0..n * k / 128)
+        .map(|i| if i % 2 == 0 { 0x3c00 } else { 0x3800 })
+        .collect();
+    let x: Vec<f32> = (0..t * k).map(|i| ((i * 29 % 17) as f32 - 8.0) / 8.0).collect();
+    let (bq, bsc) = (
+        DeviceBuffer::from_slice(&codes).expect("q"),
+        DeviceBuffer::from_slice(&sc).expect("sc"),
+    );
     let m = Module::load(&[]).expect("module");
-    let kk = m.function("gemv_mls4").expect("gemv_mls4");
-    let x = DeviceBuffer::zeroed(512).expect("x");
-    let q = DeviceBuffer::zeroed(128).expect("q");
-    let sc = DeviceBuffer::zeroed(8).expect("sc");
-    let out = DeviceBuffer::zeroed(8).expect("out");
-    let err = kk
-        .launch(
-            (1, 1, 1),
-            (1, 1, 1),
-            0,
-            &Stream::null(),
-            &[
-                (&out).into(),
-                (&x).into(),
-                (&q).into(),
-                (&sc).into(),
-                Arg::I32(8),
-                Arg::I32(2),
-                Arg::I32(128),
-                Arg::I32(0),
-            ],
-        )
-        .expect_err("the CPU carries the one-token path only");
-    assert!(err.to_string().contains("gemv_mls4"), "{err}");
+    let run = |name: &str, xs: &[f32], rows: usize| -> Vec<f32> {
+        let bx = DeviceBuffer::from_slice(xs).expect("x");
+        let out = DeviceBuffer::zeroed(rows * n * 4).expect("out");
+        m.function(name)
+            .expect("kernel")
+            .launch(
+                (1, 1, 1),
+                (1, 1, 1),
+                0,
+                &Stream::null(),
+                &[
+                    (&out).into(),
+                    (&bx).into(),
+                    (&bq).into(),
+                    (&bsc).into(),
+                    Arg::I32(rows as i32),
+                    Arg::I32(n as i32),
+                    Arg::I32(k as i32),
+                    Arg::I32(0),
+                ],
+            )
+            .expect("launch");
+        out.download(rows * n).expect("download")
+    };
+    for name in ["gemv_mls4", "gemm_mls4"] {
+        let all = run(name, &x, t);
+        for tok in 0..t {
+            let one = run("gemv_mls4", &x[tok * k..(tok + 1) * k], 1);
+            assert_eq!(&all[tok * n..(tok + 1) * n], &one[..], "{name}, token {tok}");
+        }
+    }
 }
 
 /// Gated RMSNorm: one row of 128 per block, bf16 weights, `sig` choosing sigmoid over silu. Reference below.

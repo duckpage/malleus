@@ -314,6 +314,13 @@ pub fn tables_on_disk(src: &dyn TensorSource) -> u64 {
         .sum()
 }
 
+/// Whether the weights are mapped from the model file rather than copied: the CPU backend, unless `MALLEUS_CPU_MAP=0`.
+/// Mapped weights are page cache, which the kernel reclaims and reads back from the file, so the plan does not have
+/// to find room for them.
+pub fn cpu_maps_weights() -> bool {
+    malleus_device::active() == malleus_device::Kind::Cpu && std::env::var("MALLEUS_CPU_MAP").map_or(true, |v| v != "0")
+}
+
 /// Prompt tokens per forward call: `MALLEUS_PREFILL_CHUNK`, default 16384 with hyper-connections and 2048
 /// otherwise. Larger chunks read the MoE expert weights fewer times per token, at the cost of the working set.
 pub fn prefill_chunk(cfg: &Config) -> usize {
@@ -323,6 +330,11 @@ pub fn prefill_chunk(cfg: &Config) -> usize {
     // token of a chunk that never happens.
     if cfg.family == crate::config::Family::Inkling2 {
         return crate::inkling2::PREFILL_CHUNK;
+    }
+    // The CPU backend carries the decode kernels, which take up to GEMV_MAX_T rows (the verify of a speculative
+    // step), and none of the prefill GEMMs yet: a prompt goes through in chunks of that many tokens.
+    if malleus_device::active() == malleus_device::Kind::Cpu {
+        return crate::weights::GEMV_MAX_T;
     }
     let default = if cfg.hc.is_some() { 16384 } else { 2048 };
     std::env::var("MALLEUS_PREFILL_CHUNK")

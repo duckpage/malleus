@@ -614,6 +614,13 @@ fn plan_usage(
     let mtp = std::env::var("MALLEUS_MTP").map_or(true, |v| v != "0");
     let sessions = malleus_model::memplan::sessions();
     let per_slot = (ctx / sessions).max(1);
+    // Mapped from the file (the CPU), the weights are page cache: they compete with the tables' cache, not with the
+    // sessions, and the kernel drops and rereads them under pressure instead of failing an allocation.
+    let weights = if malleus_model::memplan::cpu_maps_weights() {
+        0
+    } else {
+        weights
+    };
     malleus_model::memplan::Usage {
         weights,
         // Without a single known GPU the plan keeps the V row copy: the larger of the two sessions.

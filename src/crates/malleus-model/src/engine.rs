@@ -2088,6 +2088,28 @@ impl Model {
         n_logits: usize,
         inserts: &[(usize, &DeviceBuffer)],
     ) -> Result<Vec<f32>> {
+        // The CPU backend carries the decode kernels (up to GEMV_MAX_T rows, the width of a speculative verify) and
+        // none of the prefill GEMMs: a longer input goes through in pieces of that width, whoever the caller is.
+        if malleus_device::active() == malleus_device::Kind::Cpu && tokens.len() > GEMV_MAX_T && self.inkling2.is_none()
+        {
+            ensure!(
+                inserts.is_empty(),
+                "the CPU backend runs a prompt in pieces of {GEMV_MAX_T} tokens and has no image path yet"
+            );
+            let n = tokens.len();
+            let first = n - n_logits.min(n);
+            let mut out = Vec::new();
+            for start in (0..n).step_by(GEMV_MAX_T) {
+                let end = (start + GEMV_MAX_T).min(n);
+                let want = end.saturating_sub(first.max(start));
+                let pos = positions.map(|p| &p[start..end]);
+                let l = self.forward_mm(sess, &tokens[start..end], pos, want.max(1), &[])?;
+                if want > 0 {
+                    out.extend(l);
+                }
+            }
+            return Ok(out);
+        }
         // Inkling-2's release graph is the looped forward in `crate::inkling2`, not the generic stack: the
         // generic path's layer/state bookkeeping does not describe its 48 KV slots.
         if self.inkling2.is_some() {

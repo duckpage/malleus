@@ -54,8 +54,7 @@ impl Uploader {
     ) -> Result<DeviceBuffer> {
         // `MALLEUS_CPU_MAP=0` keeps a private copy: a dense model larger than the page cache can hold rereads its
         // weights from the file on every token when mapped (qwen38-27b, 17.5 GB, on a 32 GB box: 75 s -> 262 s).
-        if malleus_device::active() == malleus_device::Kind::Cpu
-            && std::env::var("MALLEUS_CPU_MAP").map_or(true, |v| v != "0")
+        if crate::memplan::cpu_maps_weights()
             && let Some(tf) = src.open_tensor(name)
             && let Some((_, file_off, _)) = tf.range(from, 0)
         {

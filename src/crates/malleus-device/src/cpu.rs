@@ -515,7 +515,8 @@ fn bw_copy(a: &mut Args) -> Result<()> {
 
 /// `void gemv_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N, int K, int accumulate)`
 ///
-/// One token: `out[n] = sum_k level(n,k) * sc[n][k/128] * xr[k]` over `K`, with 4-bit two's-complement codes LSB-first (two per
+/// `out[t, n] = sum_k level(n,k) * sc[n][k/128] * xr[t, k]` over `K`, for `T` tokens (`gemm_mls4` is the same
+/// arithmetic, so it shares this function), with 4-bit two's-complement codes LSB-first (two per
 /// byte, `code k` at bit `4k`), one fp16 scale per 128 weights, and `xr` already Hadamard-rotated by the caller.
 /// `accumulate` adds to `out` instead of overwriting it.
 fn gemv_mls4(a: &mut Args) -> Result<()> {
@@ -530,34 +531,29 @@ fn gemv_mls4(a: &mut Args) -> Result<()> {
     a.done()?;
     let (n, k) = (n.max(0) as usize, k.max(0) as usize);
     let groups = k / 128;
-    let x = window_f32(xr, k, "kernel `gemv_mls4`, argument 1 (xr)")?;
+    let t = t.max(0) as usize;
+    let x = window_f32(xr, t * k, "kernel `gemv_mls4`, argument 1 (xr)")?;
     let w = window(q, n * (k / 2), "kernel `gemv_mls4`, argument 2 (q)")?;
     let s = window_u16(sc, n * groups, "kernel `gemv_mls4`, argument 3 (sc)")?;
-    let y = window_f32(out, n, "kernel `gemv_mls4`, argument 0 (out)")?;
-    // SAFETY: every window above is live and sized for the loop below; `t` is 1 on the decode path, and a
-    // multi-token launch is the GEMM the CPU does not have yet.
-    // SAFETY: windows are live and 4/2-byte aligned (checked); the kernel does not outlive them.
+    let y = window_f32(out, t * n, "kernel `gemv_mls4`, argument 0 (out)")?;
+    // SAFETY: windows are live, sized for the loop below and 4/2-byte aligned (checked); the kernel does not outlive
+    // them.
     let (x, w, s) = unsafe {
         (
-            std::slice::from_raw_parts(x.addr() as *const f32, k),
+            std::slice::from_raw_parts(x.addr() as *const f32, t * k),
             w.as_slice(),
             std::slice::from_raw_parts(s.addr() as *const u16, n * groups),
         )
     };
-    if t != 1 {
-        return Err(DeviceError::new(format!(
-            "kernel `gemv_mls4`: T={t}, the CPU implementation carries the one-token decode path only"
-        )));
-    }
-    // SAFETY: the output window is live and sized `n` floats.
-    // SAFETY: the output window is live, aligned and sized `n` floats.
-    let y = unsafe { std::slice::from_raw_parts_mut(y.addr() as *mut f32, n) };
+    // SAFETY: the output window is live, aligned and sized `t * n` floats.
+    let y = unsafe { std::slice::from_raw_parts_mut(y.addr() as *mut f32, t * n) };
     pool().install(|| {
-        y.par_iter_mut().enumerate().for_each(|(row, out)| {
+        y.par_iter_mut().enumerate().for_each(|(i, out)| {
+            let (tok, row) = (i / n, i % n);
             let acc = row_mls4(
                 &w[row * (k / 2)..row * (k / 2) + k / 2],
                 &s[row * groups..(row + 1) * groups],
-                x,
+                &x[tok * k..(tok + 1) * k],
                 k,
                 groups,
             );
@@ -1766,6 +1762,13 @@ fn attention_combine(a: &mut Args) -> Result<()> {
 /// documentation: a test parses `src/kernels/*.hip` and fails when it disagrees, which is the #201 class (three
 /// launches with argument lists from before a kernel changed) made impossible to repeat here.
 const TABLE: &[(&str, usize, Impl)] = &[
+    ("gemm_mls4", 8, gemv_mls4),
+    ("gemm_mls8", 8, gemv_mls8),
+    ("gemv_mls8_t2", 8, gemv_mls8),
+    ("gemv_mls8_t3", 8, gemv_mls8),
+    ("gemv_mls8_t4", 8, gemv_mls8),
+    ("gemv_mls8_t5", 8, gemv_mls8),
+    ("gemv_mls8_t6", 8, gemv_mls8),
     ("hc_expand_bf", 5, q4::hc_expand_bf),
     ("hc_bcast_add", 6, q4::hc_bcast_add),
     ("hc_to_f32", 3, q4::hc_to_f32),
