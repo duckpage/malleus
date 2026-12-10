@@ -46,7 +46,10 @@ release carries the ROCm runtime it was built against.
 # install for this user: ~/.local/lib/malleus/<version>, `malleus` in ~/.local/bin
 curl -fsSL https://raw.githubusercontent.com/duckpage/malleus/main/deploy/install.sh | sh
 
-# fetch a model from the duckpage channel: pinned revision, sha256 checked, resumable
+# the models the duckpage channel publishes (name, size, date) and the ones already here
+malleus list
+
+# fetch one of them: pinned revision, sha256 checked, resumable
 malleus pull inkling-2-mini-mls4
 
 # run a prompt
