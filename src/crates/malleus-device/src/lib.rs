@@ -305,6 +305,38 @@ pub mod file_hint {
     pub fn will_need(_f: &std::fs::File, _offset: u64, _len: u64) {}
 }
 
+/// `MALLEUS_KTIME=1`: per-kernel GPU time from HIP events. The CPU backend has no events to time
+/// launches with, so there every call is a no-op and `enabled` is false.
+pub mod ktime {
+    use super::Result;
+
+    pub fn enabled() -> bool {
+        #[cfg(feature = "hip")]
+        if super::active() == super::Kind::Hip {
+            return malleus_hip::ktime::enabled();
+        }
+        false
+    }
+
+    pub fn section(name: &str, steps: usize) -> Result<()> {
+        #[cfg(feature = "hip")]
+        if super::active() == super::Kind::Hip {
+            return malleus_hip::ktime::section(name, steps).map_err(|e| super::DeviceError::new(e.to_string()));
+        }
+        let _ = (name, steps);
+        Ok(())
+    }
+
+    pub fn report(top: usize) -> Result<()> {
+        #[cfg(feature = "hip")]
+        if super::active() == super::Kind::Hip {
+            return malleus_hip::ktime::report(top).map_err(|e| super::DeviceError::new(e.to_string()));
+        }
+        let _ = top;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum Arg {
     Ptr(u64),

@@ -271,7 +271,7 @@ impl NgramTable {
             drop(cv.wait_timeout_while(guard, wait, |n| *n == seen));
             for id in ids {
                 if let Some((f, offset, len)) = file.range(id * rb, rb) {
-                    malleus_hip::file_hint::will_need(f, offset, len);
+                    malleus_device::file_hint::will_need(f, offset, len);
                 }
             }
         });
