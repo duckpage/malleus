@@ -170,7 +170,7 @@ fn views_release_the_ledger_once_with_the_allocation() {
     assert_eq!(malleus_device::device_bytes_live(), base);
 }
 
-/// The decode GEMV of the MLS4 format: 4-bit codes LSB-first, level = code - 8, one fp16 scale per 128 weights,
+/// The decode GEMV of the MLS4 format: 4-bit two's-complement codes LSB-first (level -8..=7), one fp16 scale per 128 weights,
 /// activations already rotated. The reference below is the definition, computed in f64.
 #[test]
 fn gemv_mls4_matches_the_definition() {
@@ -225,7 +225,7 @@ fn gemv_mls4_matches_the_definition() {
         for i in 0..k {
             let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
             let scale = if (row + i / 128) % 2 == 0 { 1.0f64 } else { 0.5f64 };
-            want += f64::from(code as i32 - 8) * scale * f64::from(xr[i]);
+            want += f64::from((((code << 4) as i8) >> 4) as i32) * scale * f64::from(xr[i]);
         }
         let err = (f64::from(got[row]) - want).abs();
         assert!(err < 1e-3, "row {row}: got {} want {want} (err {err})", got[row]);
@@ -470,7 +470,7 @@ fn gemv_mls4_fused_rotation_matches_the_definition() {
                 let scale = if (row + i / 128) % 2 == 0 { 1.0f64 } else { 0.5 };
                 // The staging buffer rounds the rotated activation to fp16.
                 let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
-                want += f64::from(code as i32 - 8) * scale * xv;
+                want += f64::from((((code << 4) as i8) >> 4) as i32) * scale * xv;
             }
             let err = (f64::from(got[row]) - want).abs();
             assert!(err < 1e-3, "{name} row {row}: got {} want {want} (err {err})", got[row]);
@@ -533,7 +533,7 @@ fn gemv_mls4_merged_maps_the_segments() {
         for i in 0..k {
             let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
             let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
-            want += f64::from(code as i32 - 8) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
+            want += f64::from((((code << 4) as i8) >> 4) as i32) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
         }
         let (seg, at) = if row < bounds[0] {
             (0, row)
@@ -1654,7 +1654,7 @@ fn kernels_accept_the_same_buffer_as_input_and_output() {
         for i in 0..k {
             let code = (codes[row * (k / 2) + i / 2] >> (4 * (i % 2))) & 0x0f;
             let xv = f64::from(half::f16::from_f32(rot[i] as f32).to_f32());
-            want += f64::from(code as i32 - 8) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
+            want += f64::from((((code << 4) as i8) >> 4) as i32) * xv * if row % 2 == 0 { 1.0 } else { 0.5 };
         }
         let err = (f64::from(got[row]) - want).abs();
         assert!(err < 1e-3, "row {row}: got {} want {want}", got[row]);
@@ -1664,4 +1664,75 @@ fn kernels_accept_the_same_buffer_as_input_and_output() {
         vec![0.0],
         "an empty segment writes nothing into the shared buffer"
     );
+}
+
+/// The MLS4 GEMV against rows packed by the converter's own quantizer (`malleus_gguf::quant::quantize_group_int4`),
+/// not by a layout this file writes: the definition tests above and the kernel once shared a wrong reading of the
+/// nibbles (`code - 8` instead of two's complement), and both passed while every weight of a real file was off by 8.
+/// The reference recomputes each level from the float row, independently of the packing.
+#[test]
+fn gemv_mls4_reads_what_the_converter_writes() {
+    cpu();
+    let _g = only();
+    let (n, k) = (8usize, 512usize);
+    let groups = k / 128;
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
+    };
+    let w: Vec<f32> = (0..n * k).map(|_| rnd()).collect();
+    let xr: Vec<f32> = (0..k).map(|_| rnd()).collect();
+    let mut codes = vec![0u8; n * (k / 2)];
+    let mut sc = vec![0u8; n * groups * 2];
+    let mut deq = vec![0f64; n * k];
+    for row in 0..n {
+        for g in 0..groups {
+            let src = &w[row * k + g * 128..row * k + (g + 1) * 128];
+            let (nib, s) = malleus_gguf::quant::quantize_group_int4(src);
+            let off = row * (k / 2) + g * 64;
+            codes[off..off + 64].copy_from_slice(&nib);
+            let bits = half::f16::from_f32(s).to_bits();
+            sc[(row * groups + g) * 2..(row * groups + g) * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+            // The level the quantizer chose, recomputed from the float row: independent of the packing.
+            for i in 0..128 {
+                let q = if s > 0.0 {
+                    (src[i] / s).round().clamp(-8.0, 7.0)
+                } else {
+                    0.0
+                };
+                deq[row * k + g * 128 + i] = f64::from(q) * f64::from(s);
+            }
+        }
+    }
+    let bq = DeviceBuffer::from_slice(&codes).expect("q");
+    let bsc = DeviceBuffer::from_slice(&sc).expect("sc");
+    let bx = DeviceBuffer::from_slice(&xr).expect("xr");
+    let bout = DeviceBuffer::zeroed(n * 4).expect("out");
+    let m = Module::load(&[]).expect("module");
+    m.function("gemv_mls4")
+        .expect("gemv_mls4")
+        .launch(
+            (1, 1, 1),
+            (1, 1, 1),
+            0,
+            &Stream::null(),
+            &[
+                (&bout).into(),
+                (&bx).into(),
+                (&bq).into(),
+                (&bsc).into(),
+                Arg::I32(1),
+                Arg::I32(n as i32),
+                Arg::I32(k as i32),
+                Arg::I32(0),
+            ],
+        )
+        .expect("launch");
+    let got: Vec<f32> = bout.download(n).expect("download");
+    for row in 0..n {
+        let want: f64 = (0..k).map(|i| deq[row * k + i] * f64::from(xr[i])).sum();
+        let err = (f64::from(got[row]) - want).abs();
+        assert!(err < 1e-3, "row {row}: got {} want {want} (err {err})", got[row]);
+    }
 }

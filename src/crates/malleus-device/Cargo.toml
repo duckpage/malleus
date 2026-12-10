@@ -22,3 +22,5 @@ rayon.workspace = true
 
 [dev-dependencies]
 half.workspace = true
+# The MLS4 test packs its rows with the converter's quantizer, so the kernel is checked against what a file holds.
+malleus-gguf = { path = "../malleus-gguf" }

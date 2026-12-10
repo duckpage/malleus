@@ -342,7 +342,7 @@ fn bw_copy(a: &mut Args) -> Result<()> {
 
 /// `void gemv_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N, int K, int accumulate)`
 ///
-/// One token: `out[n] = sum_k (code(n,k) - 8) * sc[n][k/128] * xr[k]` over `K`, with 4-bit codes LSB-first (two per
+/// One token: `out[n] = sum_k level(n,k) * sc[n][k/128] * xr[k]` over `K`, with 4-bit two's-complement codes LSB-first (two per
 /// byte, `code k` at bit `4k`), one fp16 scale per 128 weights, and `xr` already Hadamard-rotated by the caller.
 /// `accumulate` adds to `out` instead of overwriting it.
 fn gemv_mls4(a: &mut Args) -> Result<()> {
@@ -443,7 +443,15 @@ fn gemv_mls8(a: &mut Args) -> Result<()> {
     Ok(())
 }
 
-/// One row of the decode GEMV: `sum_k (code - 8) * scale(k/128) * x[k]`.
+/// The level of one MLS4 weight: nibble `half` (0 = low, even `k`) of `byte`, a two's-complement int4 in -8..=7.
+/// This is `quant.rs`'s MLS4 packing, not the `RowI4` one (which stores `level + 8`): reading it as `code - 8` moves
+/// every weight by 8 and leaves the GEMV uncorrelated with the model.
+#[inline(always)]
+fn mls4_level(byte: u8, half: usize) -> i8 {
+    (((byte >> (4 * half)) << 4) as i8) >> 4
+}
+
+/// One row of the decode GEMV: `sum_k level(k) * scale(k/128) * x[k]`.
 ///
 /// The scale is hoisted out of the inner loop (it changes once every 128 weights). On aarch64 the inner loop is
 /// NEON: 16 bytes of codes are split into their low and high nibbles, the 32 activations are deinterleaved with
@@ -474,8 +482,7 @@ fn row_mls4_scalar(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usiz
         while i + 4 <= 128 {
             for (lane, slot) in acc.iter_mut().enumerate() {
                 let kk = base + i + lane;
-                let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
-                *slot += (f32::from(code) - 8.0) * x[kk];
+                *slot += f32::from(mls4_level(rowq[kk / 2], kk % 2)) * x[kk];
             }
             i += 4;
         }
@@ -486,8 +493,7 @@ fn row_mls4_scalar(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups: usiz
     if done < k {
         let mut tail = 0f32;
         for kk in done..k {
-            let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
-            tail += (f32::from(code) - 8.0) * x[kk];
+            tail += f32::from(mls4_level(rowq[kk / 2], kk % 2)) * x[kk];
         }
         total += tail * f16_bits(rowsc[groups]);
     }
@@ -508,7 +514,9 @@ unsafe fn row_mls4_neon(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups:
             let mut acc = vdupq_n_f32(0.0);
             for chunk in 0..4 {
                 // SAFETY: this group holds 128 codes and 128 activations; `chunk` stays inside both.
-                let bytes = vld1q_u8(q.add(chunk * 16));
+                // Two's-complement nibbles: flipping the sign bit makes `nibble - 8` the level, so the unsigned
+                // widening below stays as it is.
+                let bytes = veorq_u8(vld1q_u8(q.add(chunk * 16)), vdupq_n_u8(0x88));
                 let lo = vandq_u8(bytes, vdupq_n_u8(0x0f));
                 let hi = vshrq_n_u8(bytes, 4);
                 macro_rules! step {
@@ -538,8 +546,7 @@ unsafe fn row_mls4_neon(rowq: &[u8], rowsc: &[u16], x: &[f32], k: usize, groups:
         if done < k {
             let mut tail = 0f32;
             for kk in done..k {
-                let code = (rowq[kk / 2] >> (4 * (kk % 2))) & 0x0f;
-                tail += (f32::from(code) - 8.0) * x[kk];
+                tail += f32::from(mls4_level(rowq[kk / 2], kk % 2)) * x[kk];
             }
             total += tail * f16_bits(rowsc[groups]);
         }
