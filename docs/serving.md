@@ -27,6 +27,29 @@ across a network mount).
 Per [AGENTS.md](../AGENTS.md), pull onto the big disk and let a release move the one model production needs onto the
 fast one: `pull` inside the production container is not the workflow.
 
+## Without a container
+
+`deploy/install.sh` installs a release for the current user: the tarball attached to each GitHub release
+(`malleus-<version>-linux-x86_64.tar.xz`, checked against its `.sha256`) holds the same binary and ROCm libraries as
+the image. It unpacks to `~/.local/lib/malleus/<version>`, points `~/.local/lib/malleus/current` and
+`~/.local/bin/malleus` at it and keeps the previous release; `MALLEUS_VERSION` and `MALLEUS_PREFIX` choose another
+release or place. Running it again upgrades.
+
+`malleus service install` writes a systemd user unit that runs `malleus serve`, enables and starts it:
+
+| file | content |
+|---|---|
+| `~/.config/systemd/user/malleus.service` | the unit, rewritten by every install so it follows `~/.local/bin/malleus` |
+| `~/.config/malleus/malleus.env` | the settings (mode 600): models directory, host, port, key; kept across installs unless `--force` |
+
+It listens on `127.0.0.1` without a key; `--host 0.0.0.0` makes it reachable from the network and then writes a
+random `MALLEUS_API_KEY` unless `--api-key` gives one. Any variable of [environment](environment.md) goes in the env
+file, applied by `systemctl --user restart malleus`. The unit runs while the user is logged in, at boot after
+`sudo loginctl enable-linger $USER`; the maintenance marker of `scripts/maintenance.sh` holds it like the quadlet.
+`malleus service uninstall` stops and removes the unit (`--purge` the env file too); the models stay. `--name`
+installs another instance (`<name>.service`, `<name>.env`, its own `--port`). Neither command touches a unit of
+that name it did not write: on a host where the quadlet already provides `malleus.service`, install refuses.
+
 ## Run profile
 
 A model's repo can publish `malleus.json` next to the weights: the settings measured for that model, one section per
