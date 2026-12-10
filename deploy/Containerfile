@@ -48,6 +48,12 @@ RUN --mount=type=cache,target=/root/.cargo/registry \
     && mkdir -p /out/bin && cp /target/release/malleus /out/bin/ \
     && sh deploy/collect-runtime-libs.sh /out/bin/malleus /out
 
+# The release tarball's tree (#245): the image's binary and libraries, plus the notices Apache-2.0 asks to travel with
+# them. `--target dist --output type=local,dest=DIR` writes it out.
+FROM scratch AS dist
+COPY --from=build /out/ /
+COPY LICENSE NOTICE THIRD-PARTY-NOTICES.md /
+
 FROM ${DEBIAN_IMAGE} AS runtime
 ARG MALLEUS_GPU_TARGETS="gfx90c;gfx1150;gfx1151"
 ARG ROCM_VERSION=7.14.1

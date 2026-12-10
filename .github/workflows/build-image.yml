@@ -1,14 +1,15 @@
 ---
 name: build-image
-# Builds and pushes the production `runtime` image to GHCR, only when a version
-# tag (v*) is pushed manually. The version is decided explicitly, with full
+# Builds and pushes the production `runtime` image to GHCR, and attaches the standalone tarball (#245) to the
+# release, only when a version tag (v*) is pushed manually. The version is decided explicitly, with full
 # control: no build on every push, no cron, no manual dispatch.
 on:
   push:
     tags: ['v*']
 
 permissions:
-  contents: read
+  # write: the release tarball is attached to the tag's GitHub release
+  contents: write
   packages: write
 
 env:
@@ -71,3 +72,38 @@ jobs:
           # appears in GHCR as an extra `buildcache` tag next to the images
           cache-from: type=registry,ref=${{ env.IMAGE }}:${{ env.CACHE_TAG }}
           cache-to: type=registry,ref=${{ env.IMAGE }}:${{ env.CACHE_TAG }},mode=max
+
+      # The same build stage, written out as the release tarball (#245): the cache the image step just filled
+      # makes this a copy, not a second build.
+      - name: Build the release tarball
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: deploy/Containerfile
+          target: dist
+          platforms: linux/amd64
+          outputs: type=local,dest=dist
+          build-args: |
+            MALLEUS_GPU_TARGETS=${{ env.MALLEUS_GPU_TARGETS }}
+            VERSION=${{ github.ref_name }}
+          cache-from: type=registry,ref=${{ env.IMAGE }}:${{ env.CACHE_TAG }}
+
+      - name: Pack the tarball
+        id: pack
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          name="malleus-$v-linux-x86_64.tar.xz"
+          mv dist "malleus-$v"
+          chmod -R u+rwX,go+rX,go-w "malleus-$v"
+          tar --owner=0 --group=0 -cJf "$name" "malleus-$v"
+          sha256sum "$name" > "$name.sha256"
+          ./malleus-$v/bin/malleus --version | head -1
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      # Creates the release when the tag has none yet, else only adds the files: the notes stay the owner's.
+      - name: Attach to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ steps.pack.outputs.name }}
+            ${{ steps.pack.outputs.name }}.sha256
