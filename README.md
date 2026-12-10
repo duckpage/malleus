@@ -30,7 +30,7 @@ it, and quality sits at `Q4_K_M`.
 |---|---|
 | Models | Eleven carried, seven published: [one page each](docs/models/README.md) |
 | Best measured | Qwen4-35B-A3B **942 tok/s** at 1M, Qwen3.8-Flash-Next **1258 tok/s** at 512K, Ornith-1.5-35B-A3B **2.83x** llama.cpp at 131K |
-| Hardware | AMD RDNA 3.5 APUs (gfx1150, gfx1151); Vega APUs (gfx90c, Ryzen 5000U) on SIMD kernels, Qwen4 measured; a CPU backend is in development |
+| Hardware | AMD RDNA 3.5 APUs (gfx1150, gfx1151); Vega APUs (gfx90c, Ryzen 5000U) on SIMD kernels; the CPU (`--device cpu`, aarch64 measured). Qwen4 runs on all of them |
 | API | OpenAI Chat Completions + Anthropic Messages, streaming, tool calls, `logprobs`, image input, one port |
 | Speculative decoding | MTP head + chained drafts, verified in one pass |
 
