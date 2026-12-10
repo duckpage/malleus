@@ -411,6 +411,35 @@ impl DeviceBuffer {
         }
     }
 
+    /// A buffer meant to be filled from a file: `file_off` is where the bytes that go to `at` sit in the file. On the
+    /// CPU the buffer is placed so that the two have the same page phase, which lets [`DeviceBuffer::map_file`] map
+    /// the file instead of copying it; on a GPU it is a plain `alloc`.
+    pub fn alloc_phased(bytes: usize, at: usize, file_off: u64) -> Result<Self> {
+        match active() {
+            Kind::Cpu => {
+                let page = 1usize << 20;
+                // Any multiple of the page size works as the modulus: the phase is taken modulo the real page.
+                let phase = ((file_off as usize % page) + page - at % page) % page;
+                Ok(DeviceBuffer {
+                    inner: Buf::Cpu(cpu::Buf::alloc_phased(bytes, phase)?),
+                    bytes,
+                })
+            }
+            _ => Self::alloc(bytes),
+        }
+    }
+
+    /// Fills `[at, at + len)` from `file` at `file_off` by mapping the file's pages, when the backend and the page
+    /// phases allow it (the CPU, after [`DeviceBuffer::alloc_phased`]). Returns false, having done nothing, otherwise:
+    /// the caller copies as before.
+    pub fn map_file(&mut self, at: usize, file: &std::fs::File, file_off: u64, len: usize) -> Result<bool> {
+        match &self.inner {
+            Buf::Cpu(b) => b.map_file(at, file, file_off, len),
+            #[cfg(feature = "hip")]
+            Buf::Hip(_) => Ok(false),
+        }
+    }
+
     pub fn zeroed(bytes: usize) -> Result<Self> {
         let b = Self::alloc(bytes)?;
         b.memset(0, &Stream::null())?;

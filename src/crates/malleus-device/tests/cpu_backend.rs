@@ -1736,3 +1736,44 @@ fn gemv_mls4_reads_what_the_converter_writes() {
         assert!(err < 1e-3, "row {row}: got {} want {want} (err {err})", got[row]);
     }
 }
+
+/// A buffer placed with `alloc_phased` takes a file range by mapping its pages: the bytes read back are the file's,
+/// whatever the 32-byte-aligned offset, the partial pages at both ends included. A buffer whose phase does not
+/// match is left alone (false), so the caller's copy is the fallback.
+#[test]
+fn map_file_fills_a_phased_buffer_with_the_file_bytes() {
+    cpu();
+    let _g = only();
+    let dir = std::env::temp_dir().join(format!("malleus-map-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let path = dir.join("weights.bin");
+    let data: Vec<u8> = (0..300_000u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
+        .collect();
+    std::fs::write(&path, &data).expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    for (file_off, len, at) in [(32u64, 200_000usize, 0usize), (4096 + 96, 70_000, 640), (8160, 100, 0)] {
+        let mut b = DeviceBuffer::alloc_phased(at + len + 64, at, file_off).expect("alloc");
+        b.memset(0, &Stream::null()).expect("memset");
+        assert!(b.map_file(at, &f, file_off, len).expect("map"), "phase {file_off}/{at}");
+        let got: Vec<u8> = b.download(at + len + 64).expect("download");
+        assert!(got[..at].iter().all(|&v| v == 0), "bytes before `at` untouched");
+        assert_eq!(&got[at..at + len], &data[file_off as usize..file_off as usize + len]);
+        assert!(
+            got[at + len..].iter().all(|&v| v == 0),
+            "bytes after the range untouched"
+        );
+    }
+    let mut b = DeviceBuffer::alloc_phased(8192, 0, 32).expect("alloc");
+    assert!(
+        !b.map_file(0, &f, 64, 4096).expect("map"),
+        "a different phase is refused"
+    );
+    let mut plain = DeviceBuffer::alloc(8192).expect("alloc");
+    assert!(
+        !plain.map_file(0, &f, 0, 4096).expect("map"),
+        "a heap buffer is refused"
+    );
+    drop(f);
+    let _ = std::fs::remove_dir_all(&dir);
+}

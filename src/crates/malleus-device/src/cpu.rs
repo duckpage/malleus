@@ -15,7 +15,43 @@ use crate::{Arg, DeviceError, Result};
 /// One host allocation. Views hold the same `Arc`, so the memory lives until the last window is dropped.
 pub struct Alloc {
     ptr: NonNull<u8>,
-    layout: Layout,
+    size: usize,
+    backing: Backing,
+}
+
+/// Where the bytes of an allocation come from.
+enum Backing {
+    /// The global allocator, with this layout.
+    Heap(Layout),
+    /// An anonymous mapping `[base, base + len)` that `ptr` points into, so that file pages can be mapped over its
+    /// interior (`map_file`). A weight mapped this way is page cache: the kernel drops it under pressure and reads it
+    /// back from the file, instead of keeping a private copy that can only go to swap.
+    #[cfg(target_os = "linux")]
+    Mmap { base: *mut u8, len: usize },
+}
+
+#[cfg(target_os = "linux")]
+mod sys {
+    use std::ffi::c_void;
+    // The values are the same on x86_64 and aarch64 Linux.
+    pub const PROT_READ: i32 = 1;
+    pub const PROT_WRITE: i32 = 2;
+    pub const MAP_PRIVATE: i32 = 2;
+    pub const MAP_FIXED: i32 = 0x10;
+    pub const MAP_ANONYMOUS: i32 = 0x20;
+    pub const MAP_NORESERVE: i32 = 0x4000;
+    pub const PAGE: usize = 4096;
+    unsafe extern "C" {
+        pub fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+        pub fn munmap(addr: *mut c_void, len: usize) -> i32;
+        pub fn sysconf(name: i32) -> i64;
+    }
+    /// `_SC_PAGESIZE` is 30 on both architectures.
+    pub fn page() -> usize {
+        // SAFETY: sysconf has no preconditions.
+        let p = unsafe { sysconf(30) };
+        if p > 0 { p as usize } else { PAGE }
+    }
 }
 
 // SAFETY: the allocation is plain host memory, owned by the Arc.
@@ -32,13 +68,62 @@ impl Alloc {
         // SAFETY: the layout has a non-zero size.
         let ptr =
             NonNull::new(unsafe { alloc(layout) }).ok_or_else(|| DeviceError::new(format!("cpu alloc({size})")))?;
-        crate::note_alloc(layout.size());
-        let a = Arc::new(Alloc { ptr, layout });
+        Ok(Self::register(Alloc {
+            ptr,
+            size: layout.size(),
+            backing: Backing::Heap(layout),
+        }))
+    }
+
+    fn register(a: Alloc) -> Arc<Self> {
+        crate::note_alloc(a.size);
+        let a = Arc::new(a);
         registry()
             .lock()
             .unwrap()
             .insert(a.ptr.as_ptr() as u64, Arc::downgrade(&a));
-        Ok(a)
+        a
+    }
+
+    /// An allocation whose start sits at `phase` bytes past a page boundary, so that a file range whose offset has
+    /// the same phase can later be mapped over it page for page (`map_file`). The format aligns tensors to 32 bytes,
+    /// not to pages, which is why the buffer follows the file and not the other way round.
+    #[cfg(target_os = "linux")]
+    fn new_phased(bytes: usize, phase: usize) -> Result<Arc<Self>> {
+        let page = sys::page();
+        let phase = phase % page;
+        let size = bytes.max(4);
+        let len = (phase + size).div_ceil(page) * page;
+        // SAFETY: an anonymous private mapping at an address the kernel chooses.
+        let base = unsafe {
+            sys::mmap(
+                std::ptr::null_mut(),
+                len,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_PRIVATE | sys::MAP_ANONYMOUS | sys::MAP_NORESERVE,
+                -1,
+                0,
+            )
+        };
+        if base as isize == -1 {
+            return Err(DeviceError::new(format!(
+                "cpu mmap({len}): {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let base = base.cast::<u8>();
+        // SAFETY: `phase < page <= len`, inside the mapping.
+        let ptr = NonNull::new(unsafe { base.add(phase) }).ok_or_else(|| DeviceError::new("cpu mmap returned null"))?;
+        Ok(Self::register(Alloc {
+            ptr,
+            size,
+            backing: Backing::Mmap { base, len },
+        }))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn new_phased(bytes: usize, _phase: usize) -> Result<Arc<Self>> {
+        Self::new(bytes)
     }
 
     pub fn ptr(&self) -> *mut u8 {
@@ -46,20 +131,27 @@ impl Alloc {
     }
 
     pub fn len(&self) -> usize {
-        self.layout.size()
+        self.size
     }
 
     pub fn is_empty(&self) -> bool {
-        self.layout.size() == 0
+        self.size == 0
     }
 }
 
 impl Drop for Alloc {
     fn drop(&mut self) {
-        crate::note_free(self.layout.size());
-        // SAFETY: allocated with this exact layout in `Alloc::new`.
-        unsafe { dealloc(self.ptr.as_ptr(), self.layout) };
+        crate::note_free(self.size);
         registry().lock().unwrap().remove(&(self.ptr.as_ptr() as u64));
+        match self.backing {
+            // SAFETY: allocated with this exact layout in `Alloc::new`.
+            Backing::Heap(layout) => unsafe { dealloc(self.ptr.as_ptr(), layout) },
+            // SAFETY: the whole mapping made in `new_phased`, file pages mapped over it included.
+            #[cfg(target_os = "linux")]
+            Backing::Mmap { base, len } => unsafe {
+                sys::munmap(base.cast(), len);
+            },
+        }
     }
 }
 
@@ -104,6 +196,80 @@ impl Buf {
             off: 0,
             len: bytes,
         })
+    }
+
+    /// See [`Alloc::new_phased`].
+    pub fn alloc_phased(bytes: usize, phase: usize) -> Result<Self> {
+        Ok(Buf {
+            alloc: Alloc::new_phased(bytes, phase)?,
+            off: 0,
+            len: bytes,
+        })
+    }
+
+    /// Fills `[at, at + len)` of the window from `file` at `file_off`: the whole pages inside the range are the
+    /// file's own pages (a private mapping: a write would copy the page, never reach the file), the partial pages
+    /// at both ends are read. Returns false, having done nothing, when the window is not an mmap allocation or the
+    /// page phases of the buffer and of the file range differ; the caller then copies.
+    #[cfg(target_os = "linux")]
+    pub fn map_file(&self, at: usize, file: &std::fs::File, file_off: u64, len: usize) -> Result<bool> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::FileExt;
+        if !matches!(self.alloc.backing, Backing::Mmap { .. }) || at + len > self.len {
+            return Ok(false);
+        }
+        let page = sys::page();
+        let addr = self.addr() as usize + at;
+        if addr % page != (file_off as usize) % page {
+            return Ok(false);
+        }
+        let p0 = addr.div_ceil(page) * page;
+        let p1 = ((addr + len) / page) * page;
+        let io = |e: std::io::Error| DeviceError::new(format!("cpu map_file: {e}"));
+        if p0 >= p1 {
+            // SAFETY: the range is inside this live window.
+            let dst = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, len) };
+            file.read_exact_at(dst, file_off).map_err(io)?;
+            return Ok(true);
+        }
+        let head = p0 - addr;
+        let tail = addr + len - p1;
+        // SAFETY: `[p0, p1)` is whole pages inside the anonymous mapping that backs this window; MAP_FIXED replaces
+        // them with private file pages of the same length, at a file offset that is page aligned by the phase check.
+        let r = unsafe {
+            sys::mmap(
+                p0 as *mut _,
+                p1 - p0,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_PRIVATE | sys::MAP_FIXED,
+                file.as_raw_fd(),
+                (file_off + head as u64) as i64,
+            )
+        };
+        if r as isize == -1 || r as usize != p0 {
+            return Err(DeviceError::new(format!(
+                "cpu map_file: mmap of {} bytes at file offset {}: {}",
+                p1 - p0,
+                file_off + head as u64,
+                std::io::Error::last_os_error()
+            )));
+        }
+        if head > 0 {
+            // SAFETY: inside this live window, before the mapped pages.
+            let dst = unsafe { std::slice::from_raw_parts_mut(addr as *mut u8, head) };
+            file.read_exact_at(dst, file_off).map_err(io)?;
+        }
+        if tail > 0 {
+            // SAFETY: inside this live window, after the mapped pages.
+            let dst = unsafe { std::slice::from_raw_parts_mut(p1 as *mut u8, tail) };
+            file.read_exact_at(dst, file_off + (p1 - addr) as u64).map_err(io)?;
+        }
+        Ok(true)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn map_file(&self, _at: usize, _file: &std::fs::File, _file_off: u64, _len: usize) -> Result<bool> {
+        Ok(false)
     }
 
     pub fn view(alloc: Arc<Alloc>, off: usize, len: usize) -> Result<Self> {
