@@ -17,7 +17,7 @@
 
 use rayon::prelude::*;
 
-use super::{Args, f16_round, pool, row_mls4, window};
+use super::{Act, Args, dot_mls4, f16_round, pool, window};
 use crate::{DeviceError, Result};
 
 /// A typed window of a live allocation, read and written by index.
@@ -461,29 +461,34 @@ pub(super) fn hc_down4(a: &mut Args) -> Result<()> {
     let sc = view::<u16>(&mut k, sc, rp * g, "kernel `hc_down4`, argument 7 (sc)")?;
     let sg = view::<i8>(&mut k, signs, 128, "kernel `hc_down4`, argument 8 (signs)")?;
     let ru = (r + c).min(rp);
-    for s in 0..c {
-        for ta in 0..t {
-            let (xs, iv) = hc_stage(x, o, w, sg, ta, s, c, h, eps);
-            inv.put(ta * c + s, iv);
-            let rows: Vec<f32> = pool().install(|| {
-                (0..ru)
-                    .into_par_iter()
-                    .map(|row| {
-                        row_mls4(
-                            q.slice(row * kk / 2 + s * h / 2, h / 2),
-                            sc.slice(row * g + s * h / 128, h / 128),
-                            &xs,
-                            h,
-                            h / 128,
-                        )
-                    })
-                    .collect()
-            });
-            for (row, v) in rows.into_iter().enumerate() {
-                part.put((s * t + ta) * rp + row, v);
-            }
-        }
+    // Every (stream, token) input first, then one parallel pass over the rows: each row reads its four stream
+    // slices once, instead of one parallel region per stream.
+    let staged: Vec<(Act, f32)> = pool().install(|| {
+        (0..c * t)
+            .into_par_iter()
+            .map(|i| {
+                let (s, ta) = (i / t, i % t);
+                let (xs, iv) = hc_stage(x, o, w, sg, ta, s, c, h, eps);
+                (Act::new(&xs), iv)
+            })
+            .collect()
+    });
+    let mut acts = Vec::with_capacity(c * t);
+    for (i, (act, iv)) in staged.into_iter().enumerate() {
+        inv.put((i % t) * c + i / t, iv);
+        acts.push(act);
     }
+    pool().install(|| {
+        (0..ru).into_par_iter().for_each(|row| {
+            for s in 0..c {
+                let rq = q.slice(row * kk / 2 + s * h / 2, h / 2);
+                let rs = sc.slice(row * g + s * h / 128, h / 128);
+                for ta in 0..t {
+                    part.put((s * t + ta) * rp + row, dot_mls4(rq, rs, &acts[s * t + ta], h, h / 128));
+                }
+            }
+        });
+    });
     Ok(())
 }
 
@@ -606,16 +611,17 @@ pub(super) fn hc_up4(a: &mut Args) -> Result<()> {
     let w = view::<u16>(&mut k, w, c * h, "kernel `hc_up4`, argument 6 (w)")?;
     let inv = view::<f32>(&mut k, inv, t * c, "kernel `hc_up4`, argument 7 (inv)")?;
     let ar = view::<f32>(&mut k, ar, t * rp, "kernel `hc_up4`, argument 8 (ar_in)")?;
+    let acts: Vec<Act> = (0..t).map(|ta| Act::new(ar.slice(ta * rp, ku))).collect();
     pool().install(|| {
         (0..h).into_par_iter().for_each(|j| {
-            for ta in 0..t {
+            for (ta, act) in acts.iter().enumerate() {
                 let mut u = [0f32; 8];
                 for (s, us) in u.iter_mut().enumerate().take(c) {
                     let row = j * c + s;
-                    *us = row_mls4(
+                    *us = dot_mls4(
                         q.slice(row * rp / 2, ku / 2),
                         sc.slice(row * g, ku / 128),
-                        ar.slice(ta * rp, ku),
+                        act,
                         ku,
                         ku / 128,
                     );
@@ -1065,14 +1071,14 @@ pub(super) fn moe_gate_up(a: &mut Args) -> Result<()> {
     let mut xs = Vec::with_capacity(tokens);
     for tt in 0..tokens {
         let addr = xr + (tt * kk * 4) as u64;
-        xs.push(super::rotated_x(a, addr, rs, kk)?);
+        xs.push(Act::new(&super::rotated_x(a, addr, rs, kk)?));
     }
     pool().install(|| {
         (0..pairs * n).into_par_iter().with_min_len(64).for_each(|idx| {
             let (p, row) = (idx / n, idx % n);
             let e = ids.at(p).max(0) as usize;
             let r = e * n + row;
-            let v = row_mls4(q.slice(r * kk / 2, kk / 2), sc.slice(r * g, g), &xs[p / slots], kk, g);
+            let v = dot_mls4(q.slice(r * kk / 2, kk / 2), sc.slice(r * g, g), &xs[p / slots], kk, g);
             out.put(idx, v);
         });
     });
@@ -1138,6 +1144,7 @@ pub(super) fn moe_down(a: &mut Args) -> Result<()> {
     let emax = (0..t * slots).map(|p| ids.at(p).max(0) as usize).max().unwrap_or(0);
     let q = view::<u8>(&mut k, q, (emax + 1) * n * kk / 2, "kernel `moe_down`, argument 2 (q)")?;
     let sc = view::<u16>(&mut k, sc, (emax + 1) * n * g, "kernel `moe_down`, argument 3 (sc)")?;
+    let acts: Vec<Act> = (0..t * slots).map(|p| Act::new(act.slice(p * kk, kk))).collect();
     pool().install(|| {
         (0..t * n).into_par_iter().with_min_len(64).for_each(|idx| {
             let (tt, row) = (idx / n, idx % n);
@@ -1145,8 +1152,7 @@ pub(super) fn moe_down(a: &mut Args) -> Result<()> {
             for s in 0..slots {
                 let p = tt * slots + s;
                 let r = ids.at(p).max(0) as usize * n + row;
-                let x = act.slice(p * kk, kk);
-                acc += w.at(p) * row_mls4(q.slice(r * kk / 2, kk / 2), sc.slice(r * g, g), x, kk, g);
+                acc += w.at(p) * dot_mls4(q.slice(r * kk / 2, kk / 2), sc.slice(r * g, g), &acts[p], kk, g);
             }
             out.put(idx, if accumulate { out.at(idx) + acc } else { acc });
         });
@@ -1252,12 +1258,12 @@ fn gemv_rows(
     };
     let mut xs = Vec::with_capacity(t);
     for ta in 0..t {
-        xs.push(super::rotated_x(a, xr + (ta * kk * 4) as u64, rs, kk)?);
+        xs.push(Act::new(&super::rotated_x(a, xr + (ta * kk * 4) as u64, rs, kk)?));
     }
     pool().install(|| {
         (0..n).into_par_iter().with_min_len(16).for_each(|row| {
             for (ta, x) in xs.iter().enumerate() {
-                let v = row_mls4(q.slice(row * kk / 2, kk / 2), sc.slice(row * g, g), x, kk, g);
+                let v = dot_mls4(q.slice(row * kk / 2, kk / 2), sc.slice(row * g, g), x, kk, g);
                 if let Some((p, idx)) = place(ta, row) {
                     p.put(idx, if acc { p.at(idx) + v } else { v });
                 }

@@ -344,6 +344,9 @@ pub mod ktime {
         if super::active() == super::Kind::Hip {
             return malleus_hip::ktime::enabled();
         }
+        if super::active() == super::Kind::Cpu {
+            return super::cpu::ktime::enabled();
+        }
         false
     }
 
@@ -351,6 +354,9 @@ pub mod ktime {
         #[cfg(feature = "hip")]
         if super::active() == super::Kind::Hip {
             return malleus_hip::ktime::section(name, steps).map_err(|e| super::DeviceError::new(e.to_string()));
+        }
+        if super::active() == super::Kind::Cpu {
+            super::cpu::ktime::section(name, steps);
         }
         let _ = (name, steps);
         Ok(())
@@ -360,6 +366,9 @@ pub mod ktime {
         #[cfg(feature = "hip")]
         if super::active() == super::Kind::Hip {
             return malleus_hip::ktime::report(top).map_err(|e| super::DeviceError::new(e.to_string()));
+        }
+        if super::active() == super::Kind::Cpu {
+            super::cpu::ktime::report(top);
         }
         let _ = top;
         Ok(())
