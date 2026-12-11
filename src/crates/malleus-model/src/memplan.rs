@@ -129,7 +129,8 @@ impl MemInfo {
                     m.available = (m.available + a).min(m.total);
                 }
                 m
-            });
+            })
+            .or_else(Self::read_host);
         let gtt = Self::read_gtt();
         let cgroup = Self::read_cgroup();
         let over = std::env::var("MALLEUS_HOST_RAM_GIB")
@@ -187,6 +188,25 @@ impl MemInfo {
             kfd_procs: gtt.and_then(|m| m.kfd_procs),
             cgroup_total: cgroup.map(|m| m.total),
             host_ram: over,
+        })
+    }
+
+    /// The host's RAM where there is no `/proc/meminfo` (Windows): the figures the CPU backend reads.
+    fn read_host() -> Option<MemInfo> {
+        if cfg!(target_os = "linux") {
+            return None;
+        }
+        let (available, total) = malleus_device::host_mem().ok()?;
+        let (available, total) = (available as u64, total as u64);
+        Some(MemInfo {
+            total,
+            available,
+            ram_total: Some(total),
+            gtt_total: None,
+            gtt_used: None,
+            kfd_procs: None,
+            cgroup_total: None,
+            host_ram: None,
         })
     }
 

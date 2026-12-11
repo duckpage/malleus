@@ -15,7 +15,7 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 | `MALLEUS_CPU_THREADS` | N, default every core | CPU backend: workers for the row loops (`gemv_mls4` and its fused-rotation forms, `gemm_bf16`). The decode GEMV (`gemv_mls4_l1`) went from 1.7 GB/s single-thread to 9.9 GB/s on 8 cores of the aarch64 box. |
 | `MALLEUS_CPU_A8` | `0` / `1` (default `1`) | CPU backend: the MLS4 products run in W4A8, the activations quantized to int8 per 128-group and summed with the `sdot` instruction on aarch64 and with AVX2 on x86-64 (#310, #320). `0` keeps f32 activations, for an A/B. Qwen4-35B-A3B on a Snapdragon 8cx Gen 3: decode 3.3 against 1.7 tok/s, `golden --decode` 740/903 against 766/903, both within the gfx1150 band. |
 | `MALLEUS_CPU_AVX2` | `0` / `1` (default `1` where the CPU has AVX2) | CPU backend, x86-64: the W4A8 dot on AVX2, bit-identical to the scalar one (#320). `0` keeps the scalar loop, for an A/B. Qwen4-35B-A3B on a Core i7-8700: decode 3.6 against 1.55 tok/s, prompt 7.0 against 2.2. |
-| `MALLEUS_CPU_MAP` | `0` / `1` (default `1`) | CPU backend: weights are mapped from the model file instead of copied, so they live in the page cache and are read back from the disk under memory pressure instead of going to swap. Right for a MoE that touches a fraction of its weights per token (Qwen4-35B-A3B loads with 21 GB of weights and leaves the RAM free); `0` keeps a private copy, faster for a dense model larger than the page cache can hold (qwen38-27b on a 32 GB box: 75 s mapped 262 s for the same 24 tokens). |
+| `MALLEUS_CPU_MAP` | `0` / `1` (default `1`) | CPU backend: weights are mapped from the model file instead of copied, so they live in the page cache and are read back from the disk under memory pressure instead of going to swap. Right for a MoE that touches a fraction of its weights per token (Qwen4-35B-A3B loads with 21 GB of weights and leaves the RAM free); `0` keeps a private copy, faster for a dense model larger than the page cache can hold (qwen38-27b on a 32 GB box: 75 s mapped 262 s for the same 24 tokens). Linux only: on Windows the weights are always copied. |
 | `MALLEUS_CTX` | tokens or `auto`, default `32768` | Maximum context. Sizes the KV state, so it is the main memory dial. `auto` takes the largest context the memory pre-flight accepts with a 5 % margin, up to the default model's native window, and prints it at start-up. |
 | `MALLEUS_MAX_TOKENS` | tokens, default `8192` | Default reply budget when the request does not set `max_tokens`. |
 | `MALLEUS_DEFAULT_THINKING` | `true` / `false` (default `true`) | Reasoning on/off when the request does not say. |
@@ -114,6 +114,10 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 | `MALLEUS_TRACE_ROUTE` | file path (off) | Debug: append the experts the router picked (`layer t row id:weight ...`), the input of `scripts/expert_cache.py`. Synchronizes once per layer, so a trace run is slower. |
 | `MALLEUS_DEBUG_SNAPS` | any value (default off) | Debug: log the prompt-snapshot bookkeeping. |
 | `MALLEUS_TIMING` | any value (default off) | Debug: print timings of the n-gram embedding step. |
+
+A build without ROCm (`cargo build --release --bin malleus --no-default-features --features cpu`) has only the CPU
+backend, and is the one that builds on Windows (x86_64, MSVC); the HIP backend there is still being evaluated (#247).
+On Windows the models directory defaults to `%LOCALAPPDATA%\malleus\models`, and `malleus service` is not available.
 
 The model directory, `pull`, the run profile and the API surfaces are in [serving](serving.md); the model files and
 their formats are in [models](models/README.md).

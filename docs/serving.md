@@ -3,7 +3,7 @@
 ## The model directory
 
 Every command uses **one directory**: `--dir`, else `MALLEUS_MODELS_DIR`, else `$XDG_DATA_HOME/malleus/models`
-(`~/.local/share/malleus/models`). `serve` reads it, `pull` writes into it, and a `.malleus` copied in by hand is a
+(`~/.local/share/malleus/models`; `%LOCALAPPDATA%\malleus\models` on Windows). `serve` reads it, `pull` writes into it, and a `.malleus` copied in by hand is a
 model like the others. With `--models-dir`, **one model stays resident at a time**: a request for another model
 unloads the current one and loads the new one on the GPU thread, so its first request pays the load and starts with
 an empty prompt cache. The tokenizer and EOS ids follow the selected model; context length and tuning stay

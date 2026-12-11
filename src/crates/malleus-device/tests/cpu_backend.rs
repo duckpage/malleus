@@ -1795,7 +1795,9 @@ fn gemv_mls4_reads_what_the_converter_writes() {
 
 /// A buffer placed with `alloc_phased` takes a file range by mapping its pages: the bytes read back are the file's,
 /// whatever the 32-byte-aligned offset, the partial pages at both ends included. A buffer whose phase does not
-/// match is left alone (false), so the caller's copy is the fallback.
+/// match is left alone (false), so the caller's copy is the fallback. Linux only: elsewhere `map_file` always
+/// declines and the weights are copied (#247).
+#[cfg(target_os = "linux")]
 #[test]
 fn map_file_fills_a_phased_buffer_with_the_file_bytes() {
     cpu();

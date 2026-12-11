@@ -85,6 +85,7 @@ impl TensorFile {
     /// The same tensor behind a file opened again, so that access hints set on it (which belong to the open file
     /// description, shared by duplicated descriptors) do not reach the loader's sequential reads. Unchanged when
     /// the file cannot be opened again.
+    #[cfg(target_os = "linux")]
     pub fn reopened(self) -> Self {
         use std::os::fd::AsRawFd;
         match std::fs::File::open(format!("/proc/self/fd/{}", self.file.as_raw_fd())) {
@@ -93,20 +94,57 @@ impl TensorFile {
         }
     }
 
+    /// Without `/proc/self/fd` there is nothing to reopen through, and no access hints to keep apart.
+    #[cfg(not(target_os = "linux"))]
+    pub fn reopened(self) -> Self {
+        self
+    }
+
     /// The file and the byte range of the tensor in it, for access hints.
     pub fn range(&self, start: usize, len: usize) -> Option<(&std::fs::File, u64, u64)> {
         (start + len <= self.size).then(|| (&self.file, self.offset + start as u64, len as u64))
     }
 
     pub fn read_at(&self, start: usize, buf: &mut [u8]) -> std::io::Result<()> {
-        use std::os::unix::fs::FileExt;
         if start + buf.len() > self.size {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "read past tensor end",
             ));
         }
-        self.file.read_exact_at(buf, self.offset + start as u64)
+        read_exact_at(&self.file, buf, self.offset + start as u64)
+    }
+}
+
+/// Fills `buf` from `file` at `off`, from any thread: a positional read on Unix, `seek_read` on Windows, where the
+/// offset travels with each call so concurrent readers of one handle do not race on the cursor.
+pub fn read_exact_at(file: &std::fs::File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let (mut buf, mut off) = (buf, off);
+        while !buf.is_empty() {
+            match file.seek_read(buf, off) {
+                Ok(0) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                Ok(n) => {
+                    buf = &mut buf[n..];
+                    off += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
     }
 }
 

@@ -170,6 +170,11 @@ impl Catalog {
 /// skipped), canonicalized and sorted.
 pub fn files_in(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
+    // Compared canonical to canonical: a directory reached through a link (or, on Windows, a short or non-verbatim
+    // path) is not a prefix of its own files' canonical paths.
+    let root = dir
+        .canonicalize()
+        .with_context(|| format!("reading {}", dir.display()))?;
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -177,7 +182,7 @@ pub fn files_in(dir: &std::path::Path) -> Result<Vec<PathBuf>> {
             continue;
         }
         let canonical = path.canonicalize()?;
-        if !canonical.starts_with(dir) {
+        if !canonical.starts_with(&root) {
             eprintln!(
                 "warning: skipping {}: it resolves outside {}",
                 path.display(),
@@ -287,6 +292,8 @@ mod tests {
         dir
     }
 
+    // Creating a symlink on Windows needs a privilege a test cannot count on.
+    #[cfg(unix)]
     #[test]
     fn discovery_keeps_malleus_files_and_rejects_symlinks_that_escape() {
         let base = temp_dir("discover");

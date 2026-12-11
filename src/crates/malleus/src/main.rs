@@ -1,7 +1,34 @@
 #![forbid(unsafe_code)]
 
 mod models;
+#[cfg(target_os = "linux")]
 mod service;
+
+/// `malleus service` writes a systemd user unit: on another system the command is there and says so.
+#[cfg(not(target_os = "linux"))]
+mod service {
+    use std::path::PathBuf;
+
+    #[allow(dead_code)]
+    pub struct Install {
+        pub name: String,
+        pub models_dir: PathBuf,
+        pub host: String,
+        pub port: u16,
+        pub api_key: Option<String>,
+        pub ctx: Option<String>,
+        pub force: bool,
+        pub no_start: bool,
+    }
+
+    pub fn install(_: Install) -> anyhow::Result<()> {
+        anyhow::bail!("`malleus service` installs a systemd user unit, and runs on Linux only")
+    }
+
+    pub fn uninstall(_: &str, _: bool) -> anyhow::Result<()> {
+        anyhow::bail!("`malleus service` installs a systemd user unit, and runs on Linux only")
+    }
+}
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, Subcommand};
@@ -776,13 +803,21 @@ fn apply_profile(model: &Path) -> Result<()> {
     if add.is_empty() || applied {
         return Ok(());
     }
-    use std::os::unix::process::CommandExt;
-    let err = std::process::Command::new(std::env::current_exe()?)
-        .args(std::env::args_os().skip(1))
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(std::env::args_os().skip(1))
         .envs(add)
-        .env("MALLEUS_PROFILE_APPLIED", "1")
-        .exec();
-    Err(err).context("starting again with the run profile")
+        .env("MALLEUS_PROFILE_APPLIED", "1");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(cmd.exec()).context("starting again with the run profile")
+    }
+    // No exec in place elsewhere: the second image runs as a child, and its exit code is this process's.
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status().context("starting again with the run profile")?;
+        std::process::exit(status.code().unwrap_or(1));
+    }
 }
 
 /// The file the server loads first: `MALLEUS_DEFAULT_MODEL`, or the only model in the directory.
@@ -2779,18 +2814,23 @@ fn serve(
             .with_graceful_shutdown(async {
                 // In a container the server is PID 1, which ignores a SIGTERM it has no handler for: without this
                 // every `podman stop` / `systemctl stop` ran into its timeout and ended in SIGKILL.
-                use tokio::signal::unix::{SignalKind, signal};
-                match signal(SignalKind::terminate()) {
-                    Ok(mut term) => {
-                        tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {}
-                            _ = term.recv() => {}
+                #[cfg(unix)]
+                {
+                    use tokio::signal::unix::{SignalKind, signal};
+                    match signal(SignalKind::terminate()) {
+                        Ok(mut term) => {
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {}
+                                _ = term.recv() => {}
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tokio::signal::ctrl_c().await;
                         }
                     }
-                    Err(_) => {
-                        let _ = tokio::signal::ctrl_c().await;
-                    }
                 }
+                #[cfg(not(unix))]
+                let _ = tokio::signal::ctrl_c().await;
                 eprintln!("shutting down");
             })
             .await?;

@@ -37,10 +37,12 @@ pub struct Layout {
 
 impl Layout {
     /// `--dir`, else `MALLEUS_MODELS_DIR`, else `$XDG_DATA_HOME/malleus/models`
-    /// (`~/.local/share/malleus/models`).
+    /// (`~/.local/share/malleus/models`; `%LOCALAPPDATA%\malleus\models` on Windows).
     pub fn resolve(flag: Option<&Path>) -> Result<Self> {
         let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        Self::from_values(flag, env("MALLEUS_MODELS_DIR"), env("XDG_DATA_HOME"), env("HOME"))
+        // Windows has no XDG directories: its per-user data directory takes the same place.
+        let data = env("XDG_DATA_HOME").or_else(|| if cfg!(windows) { env("LOCALAPPDATA") } else { None });
+        Self::from_values(flag, env("MALLEUS_MODELS_DIR"), data, env("HOME"))
     }
 
     /// The resolution itself, with the environment passed in: a test can vary it, and every caller goes through
