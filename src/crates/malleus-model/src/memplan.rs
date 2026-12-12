@@ -615,7 +615,13 @@ pub fn reserve_bytes(cfg: &Config, chunk: usize, moe_y_half: bool) -> u64 {
 /// RAM the check leaves to the host when `tables` bytes are read from disk while the engine runs:
 /// `MALLEUS_HOST_RESERVE_GIB`, default 8 GiB, never more than the tables themselves.
 pub fn host_reserve_bytes(tables: u64) -> u64 {
-    env_gib("MALLEUS_HOST_RESERVE_GIB").unwrap_or(8 * GIB).min(tables)
+    host_reserve(tables, cpu_maps_weights(), env_gib("MALLEUS_HOST_RESERVE_GIB"))
+}
+
+/// With the weights mapped (the CPU) they share the page cache with the tables, so the tables' share is speed, not a
+/// condition to start: no default reserve there, only an explicit one (#322).
+fn host_reserve(tables: u64, mapped: bool, explicit: Option<u64>) -> u64 {
+    explicit.unwrap_or(if mapped { 0 } else { 8 * GIB }).min(tables)
 }
 
 /// Sessions the scheduler keeps resident: `MALLEUS_SLOTS`, default 1. One in-flight request holds one session and
@@ -691,6 +697,15 @@ mod tests {
             line.contains("29.0 GiB") && line.contains("133.0 GiB") && line.contains("0 process"),
             "{line}"
         );
+    }
+
+    #[test]
+    fn mapped_weights_leave_no_default_reserve_for_the_tables() {
+        let tables = 12 * GIB;
+        assert_eq!(host_reserve(tables, false, None), 8 * GIB);
+        assert_eq!(host_reserve(tables, true, None), 0);
+        assert_eq!(host_reserve(tables, true, Some(3 * GIB)), 3 * GIB);
+        assert_eq!(host_reserve(GIB, false, None), GIB);
     }
 
     #[test]
@@ -848,8 +863,8 @@ mod tests {
             host: 8 * GIB,
         };
         assert_eq!(u.total(), 20 * GIB);
-        assert_eq!(host_reserve_bytes(0), 0);
-        assert_eq!(host_reserve_bytes(3 * GIB), 3 * GIB);
+        assert_eq!(host_reserve(0, false, None), 0);
+        assert_eq!(host_reserve(3 * GIB, false, None), 3 * GIB);
     }
 
     #[test]
