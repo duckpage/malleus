@@ -703,6 +703,70 @@ pub(crate) fn dot_mls4(rowq: &[u8], rowsc: &[u16], act: &Act, k: usize, groups: 
     row_mls4_q8_scalar(rowq, rowsc, &act.q, &act.s, groups)
 }
 
+/// [`dot_mls4`] of one row against several activation rows: `out[j] = dot_mls4(row, acts[j])`, bit for bit. On AVX2
+/// the nibbles are widened once per four tokens instead of once per token, which is what a prompt reuses (#310).
+pub(crate) fn dot_mls4_n(rowq: &[u8], rowsc: &[u16], acts: &[&Act], k: usize, groups: usize, out: &mut [f32]) {
+    // Only x86-64 has a four-token kernel; elsewhere every token takes the single dot.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    let mut j = 0;
+    #[cfg(target_arch = "x86_64")]
+    if *AVX2 {
+        while j + 4 <= acts.len() {
+            let a = [acts[j], acts[j + 1], acts[j + 2], acts[j + 3]];
+            if a.iter().any(|x| x.q.is_empty()) {
+                break;
+            }
+            // SAFETY: the CPU has AVX2; the row holds `groups` groups of 64 code bytes, every activation
+            // `groups * 128` codes and `groups` scales.
+            let v = unsafe { rows4_mls4_q8_avx2(rowq, rowsc, a.map(|x| (&x.q[..], &x.s[..])), groups) };
+            out[j..j + 4].copy_from_slice(&v);
+            j += 4;
+        }
+    }
+    for (o, a) in out[j..acts.len()].iter_mut().zip(&acts[j..]) {
+        *o = dot_mls4(rowq, rowsc, a, k, groups);
+    }
+}
+
+/// [`row_mls4_q8_avx2`] for four activation rows at once: the same integer sums and the same per-group f32
+/// multiply-add, so each lane is that kernel's result.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn rows4_mls4_q8_avx2(rowq: &[u8], rowsc: &[u16], xs: [(&[i8], &[f32]); 4], groups: usize) -> [f32; 4] {
+    use std::arch::x86_64::*;
+    let mut total = [0f32; 4];
+    let low = _mm_set1_epi8(0x0f);
+    let bias = _mm_set1_epi8(8);
+    let ones = _mm256_set1_epi16(1);
+    for (g, &sw) in rowsc.iter().enumerate().take(groups) {
+        // SAFETY: group `g` holds 64 code bytes and 128 activations in each row (checked by the caller's sizes).
+        unsafe {
+            let qp = rowq.as_ptr().add(g * 64);
+            let mut acc = [_mm256_setzero_si256(); 4];
+            for c in 0..4 {
+                let b = _mm_loadu_si128(qp.add(c * 16).cast());
+                let lo = _mm_sub_epi8(_mm_xor_si128(_mm_and_si128(b, low), bias), bias);
+                let hi = _mm_sub_epi8(_mm_xor_si128(_mm_and_si128(_mm_srli_epi16::<4>(b), low), bias), bias);
+                let w = _mm256_set_m128i(hi, lo);
+                let aw = _mm256_sign_epi8(w, w);
+                for (acc, (q, _)) in acc.iter_mut().zip(&xs) {
+                    let x = _mm256_loadu_si256(q.as_ptr().add(g * 128 + c * 32).cast());
+                    let pairs = _mm256_maddubs_epi16(aw, _mm256_sign_epi8(x, w));
+                    *acc = _mm256_add_epi32(*acc, _mm256_madd_epi16(pairs, ones));
+                }
+            }
+            let sw = f16_bits(sw);
+            for ((t, acc), (_, s)) in total.iter_mut().zip(acc).zip(&xs) {
+                let h = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+                let h = _mm_add_epi32(h, _mm_shuffle_epi32::<0b01_00_11_10>(h));
+                let h = _mm_add_epi32(h, _mm_shuffle_epi32::<0b10_11_00_01>(h));
+                *t += _mm_cvtsi128_si32(h) as f32 * (s[g] * sw);
+            }
+        }
+    }
+    total
+}
+
 #[cfg(target_arch = "x86_64")]
 /// `MALLEUS_CPU_AVX2=0` keeps the scalar definition, for an A/B.
 static AVX2: LazyLock<bool> = LazyLock::new(|| {
@@ -1004,13 +1068,20 @@ fn hadamard128(a: &mut Args) -> Result<()> {
     let ov = window(out, len * 4, "kernel `hadamard128`, argument 0 (out)")?;
     // SAFETY: every window is live and sized for the call below; `hadamard` reads them as bytes.
     let (xs, ss) = unsafe { (xv.as_slice(), sv.as_slice()) };
-    let rot = hadamard(xs, ss, len)?;
-    // SAFETY: the output window is live and sized `len` floats; nothing else refers to it here.
+    // SAFETY: the output window is live and sized `len` floats; nothing else refers to it here (an in-place call
+    // reads each block before it writes it, inside one worker).
     let ov = unsafe { ov.as_mut_slice() };
-    for (i, v) in rot.iter().enumerate() {
-        put_f32(ov, i, *v);
-    }
-    Ok(())
+    // Blocks are independent: a prompt's rows go to the pool in runs of 32 blocks.
+    const RUN: usize = 32 * 128 * 4;
+    pool().install(|| {
+        ov.par_chunks_mut(RUN).enumerate().try_for_each(|(c, o)| {
+            let rot = hadamard(&xs[c * RUN..c * RUN + o.len()], ss, o.len() / 4)?;
+            for (i, v) in rot.iter().enumerate() {
+                put_f32(o, i, *v);
+            }
+            Ok(())
+        })
+    })
 }
 
 /// `void embed_bf16(float* out, const bf16_t* table, const int* ids, int H)`: one row per block.
@@ -1283,31 +1354,41 @@ fn gemm_bf16(a: &mut Args) -> Result<()> {
     // The input rows as f32 once, the weights widened from bf16 per row; eight partial sums so the loop
     // vectorizes (the order of the sum is not the serial one, a float rounding difference).
     let xs: Vec<f32> = (0..t * k).map(|i| le_f32(xv, i)).collect();
-    let vals: Vec<f32> = pool().install(|| {
-        (0..t * n)
-            .into_par_iter()
-            .with_min_len(8)
-            .map(|idx| {
-                let (tt, nn) = (idx / n, idx % n);
-                let x = &xs[tt * k..(tt + 1) * k];
-                let w = &wv[nn * k * 2..(nn + 1) * k * 2];
-                let mut acc = [0f32; 8];
-                let full = k / 8 * 8;
-                for c in (0..full).step_by(8) {
-                    for l in 0..8 {
-                        let bits = u16::from_le_bytes([w[(c + l) * 2], w[(c + l) * 2 + 1]]);
-                        acc[l] += x[c + l] * bf16_val(bits);
+    // A row is widened once for all the tokens of a prompt; per (token, row) the sum is the same eight lanes in the
+    // same order, so the result does not depend on T.
+    let dot = |x: &[f32], w: &[f32]| {
+        let mut acc = [0f32; 8];
+        let full = k / 8 * 8;
+        for c in (0..full).step_by(8) {
+            for l in 0..8 {
+                acc[l] += x[c + l] * w[c + l];
+            }
+        }
+        let mut s: f32 = acc.iter().sum();
+        for kk in full..k {
+            s += x[kk] * w[kk];
+        }
+        s
+    };
+    // rows[nn * t + tt]; one widened row a worker, reused.
+    let mut rows = vec![0f32; n * t];
+    if t > 0 {
+        pool().install(|| {
+            rows.par_chunks_mut(t)
+                .enumerate()
+                .with_min_len(8usize.div_ceil(t))
+                .for_each_init(Vec::new, |wf: &mut Vec<f32>, (nn, out)| {
+                    let w = &wv[nn * k * 2..(nn + 1) * k * 2];
+                    wf.clear();
+                    wf.extend((0..k).map(|i| bf16_val(u16::from_le_bytes([w[i * 2], w[i * 2 + 1]]))));
+                    for (tt, o) in out.iter_mut().enumerate() {
+                        *o = dot(&xs[tt * k..(tt + 1) * k], wf);
                     }
-                }
-                let mut s: f32 = acc.iter().sum();
-                for kk in full..k {
-                    s += x[kk] * bf16_val(u16::from_le_bytes([w[kk * 2], w[kk * 2 + 1]]));
-                }
-                s
-            })
-            .collect()
-    });
-    for (idx, v) in vals.into_iter().enumerate() {
+                })
+        });
+    }
+    let vals = (0..t * n).map(|idx| rows[(idx % n) * t + idx / n]);
+    for (idx, v) in vals.enumerate() {
         let slot = &mut ov[idx * 4..idx * 4 + 4];
         let v = if acc != 0 {
             f32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]) + v
@@ -1422,7 +1503,8 @@ fn conv_qk_norm(a: &mut Args) -> Result<()> {
     let ov = window(out, t * c * 4, "kernel `conv_qk_norm`, argument 0 (out)")?;
     // SAFETY: every window is live and sized for the loops below.
     let (iv, wv, sv, ov) = unsafe { (iv.as_slice(), wv.as_slice(), sv.as_slice(), ov.as_mut_slice()) };
-    for ti in 0..t {
+    // One token a worker: the inputs and the state are only read, each token writes its own row.
+    let row = |(ti, orow): (usize, &mut [u8])| {
         for grp in 0..groups {
             let mut y = [0f32; 128];
             for (i, slot) in y.iter_mut().enumerate() {
@@ -1451,9 +1533,12 @@ fn conv_qk_norm(a: &mut Args) -> Result<()> {
                 }
             }
             for (i, v) in y.iter().enumerate() {
-                put_f32(ov, ti * c + grp * 128 + i, *v);
+                put_f32(orow, grp * 128 + i, *v);
             }
         }
+    };
+    if c > 0 {
+        pool().install(|| ov[..t * c * 4].par_chunks_mut(c * 4).enumerate().for_each(row));
     }
     Ok(())
 }
@@ -1828,13 +1913,15 @@ fn attention_split(a: &mut Args) -> Result<()> {
     // SAFETY: every window is live and sized for the loops below.
     let (pv, qv, kv, vv) = unsafe { (pv.as_mut_slice(), qv.as_slice(), kv.as_slice(), vv.as_slice()) };
     const HD: usize = 256;
-    for th in 0..rows {
+    // Every (row, split) owns one `part` record: they run on the pool, a prompt's rows and a decode step's splits.
+    let work = |(i, rec): (usize, &mut [u8])| {
+        let (th, split) = (i / nsplit, i % nsplit);
         let ti = th / nh;
         let hh = th % nh;
         let kh = hh / (nh / nkv);
         let nkeys = cache_pos0 + ti + 1;
         let qrow: Vec<f32> = (0..HD).map(|d| le_f32(qv, th * HD + d) * scale).collect();
-        for split in 0..nsplit {
+        {
             let k_end = nkeys.min((split + 1) * 256);
             let mut wm = [f32::NEG_INFINITY; 8];
             let mut wl = [0f32; 8];
@@ -1890,13 +1977,20 @@ fn attention_split(a: &mut Args) -> Result<()> {
                     }
                 }
             }
-            let base = (th * nsplit + split) * (HD + 2);
-            put_f32(pv, base, m);
-            put_f32(pv, base + 1, l);
+            put_f32(rec, 0, m);
+            put_f32(rec, 1, l);
             for (d, &v) in out.iter().enumerate() {
-                put_f32(pv, base + 2 + d, v);
+                put_f32(rec, 2 + d, v);
             }
         }
+    };
+    if nsplit > 0 {
+        pool().install(|| {
+            pv.par_chunks_mut((HD + 2) * 4)
+                .enumerate()
+                .take(rows * nsplit)
+                .for_each(work)
+        });
     }
     Ok(())
 }
@@ -1946,8 +2040,14 @@ fn attention_combine(a: &mut Args) -> Result<()> {
 /// documentation: a test parses `src/kernels/*.hip` and fails when it disagrees, which is the #201 class (three
 /// launches with argument lists from before a kernel changed) made impossible to repeat here.
 const TABLE: &[(&str, usize, Impl)] = &[
-    ("gemm_mls4", 8, gemv_mls4),
-    ("gemm_mls8", 8, gemv_mls8),
+    ("gemm_mls4", 8, q4::gemm_mls4),
+    ("gemm_simd_mls4", 8, q4::gemm_mls4),
+    ("gemm_mls8", 8, q4::gemm_mls8),
+    ("gemm_simd_mls8", 8, q4::gemm_mls8),
+    ("moe_sort", 11, q4::moe_sort),
+    ("moe_gather_f32", 6, q4::moe_gather_f32),
+    ("moe_gemm_expert", 9, q4::moe_gemm_expert),
+    ("moe_combine", 7, q4::moe_combine),
     ("gemv_mls8_t2", 8, gemv_mls8),
     ("gemv_mls8_t3", 8, gemv_mls8),
     ("gemv_mls8_t4", 8, gemv_mls8),
@@ -2310,6 +2410,25 @@ mod a8_tests {
             // SAFETY: AVX2 checked above; the slices hold `groups` full groups.
             let b = unsafe { row_mls4_q8_avx2(&q, &sc, &act.q, &act.s, groups) };
             assert_eq!(a.to_bits(), b.to_bits(), "seed {seed}");
+        }
+    }
+
+    /// One row against several tokens gives, token by token, the bits of the single-token dot, tails included.
+    #[test]
+    fn the_multi_token_dot_is_the_single_one_bit_for_bit() {
+        for seed in 1..20 {
+            let groups = 1 + (seed as usize % 8);
+            let (q, sc, _) = data(groups, seed);
+            let tokens = 1 + (seed as usize % 11);
+            let xs: Vec<Vec<f32>> = (0..tokens).map(|j| data(groups, seed * 100 + j as u64).2).collect();
+            let acts: Vec<Act> = xs.iter().map(|x| Act::new(x)).collect();
+            let refs: Vec<&Act> = acts.iter().collect();
+            let mut out = vec![0f32; tokens];
+            dot_mls4_n(&q, &sc, &refs, groups * 128, groups, &mut out);
+            for (j, a) in acts.iter().enumerate() {
+                let one = dot_mls4(&q, &sc, a, groups * 128, groups);
+                assert_eq!(one.to_bits(), out[j].to_bits(), "seed {seed}, token {j}");
+            }
         }
     }
 }

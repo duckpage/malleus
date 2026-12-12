@@ -351,12 +351,20 @@ pub fn prefill_chunk(cfg: &Config) -> usize {
     if cfg.family == crate::config::Family::Inkling2 {
         return crate::inkling2::PREFILL_CHUNK;
     }
-    // The CPU backend carries the decode kernels, which take up to GEMV_MAX_T rows (the verify of a speculative
-    // step), and none of the prefill GEMMs yet: a prompt goes through in chunks of that many tokens.
-    if malleus_device::active() == malleus_device::Kind::Cpu {
+    // The CPU backend carries the prompt GEMMs of the hyper-connection family only (#310): the others go through in
+    // pieces of the decode width (GEMV_MAX_T rows, the verify of a speculative step).
+    let cpu = malleus_device::active() == malleus_device::Kind::Cpu;
+    if cpu && cfg.hc.is_none() {
         return crate::weights::GEMV_MAX_T;
     }
-    let default = if cfg.hc.is_some() { 16384 } else { 2048 };
+    // On the CPU a chunk past a few hundred tokens buys little: the experts are already read once per chunk.
+    let default = if cpu {
+        512
+    } else if cfg.hc.is_some() {
+        16384
+    } else {
+        2048
+    };
     std::env::var("MALLEUS_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
