@@ -208,6 +208,54 @@ pub fn mem_get_info() -> Result<(usize, usize)> {
     }
 }
 
+/// Free and total physical memory as Windows counts them: `ullAvailPhys` already includes the standby list, the
+/// page cache that `MemAvailable` counts on Linux.
+#[cfg(windows)]
+fn cpu_mem() -> Result<(usize, usize)> {
+    #[repr(C)]
+    struct MemoryStatusEx {
+        length: u32,
+        memory_load: u32,
+        total_phys: u64,
+        avail_phys: u64,
+        total_page_file: u64,
+        avail_page_file: u64,
+        total_virtual: u64,
+        avail_virtual: u64,
+        avail_extended_virtual: u64,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+    }
+    let mut st = MemoryStatusEx {
+        length: std::mem::size_of::<MemoryStatusEx>() as u32,
+        memory_load: 0,
+        total_phys: 0,
+        avail_phys: 0,
+        total_page_file: 0,
+        avail_page_file: 0,
+        total_virtual: 0,
+        avail_virtual: 0,
+        avail_extended_virtual: 0,
+    };
+    // SAFETY: `st` is a MEMORYSTATUSEX with its length set, as the call requires.
+    if unsafe { GlobalMemoryStatusEx(&mut st) } == 0 {
+        return Err(DeviceError::new(format!(
+            "cpu: GlobalMemoryStatusEx: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    Ok((st.avail_phys as usize, st.total_phys as usize))
+}
+
+/// The host's physical memory, as the operating system reports it to a process: public so that the memory plan
+/// reads the same figures as the CPU backend where there is no `/proc/meminfo`.
+pub fn host_mem() -> Result<(usize, usize)> {
+    cpu_mem()
+}
+
+#[cfg(not(windows))]
 fn cpu_mem() -> Result<(usize, usize)> {
     let text = std::fs::read_to_string("/proc/meminfo")
         .map_err(|e| DeviceError::new(format!("cpu: reading /proc/meminfo: {e}")))?;

@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 pub struct SafeTensors {
@@ -113,6 +112,6 @@ impl TensorSource for SafeTensors {
                 "read past tensor end",
             ));
         }
-        self.files[*fid].read_exact_at(buf, (info.offset + start) as u64)
+        crate::read_exact_at(&self.files[*fid], buf, (info.offset + start) as u64)
     }
 }

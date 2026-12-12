@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 const MAGIC: &[u8; 4] = b"GGUF";
@@ -382,7 +381,7 @@ impl TensorSource for Gguf {
                 "read past tensor end",
             ));
         }
-        self.file.read_exact_at(buf, (info.offset + start) as u64)
+        crate::read_exact_at(&self.file, buf, (info.offset + start) as u64)
     }
 
     fn open_tensor(&self, name: &str) -> Option<crate::TensorFile> {
