@@ -695,7 +695,53 @@ pub(crate) fn dot_mls4(rowq: &[u8], rowsc: &[u16], act: &Act, k: usize, groups: 
         // of 64 code bytes and the activation `groups * 128` codes.
         return unsafe { row_mls4_q8_sdot(rowq, rowsc, &act.q, &act.s, groups) };
     }
+    #[cfg(target_arch = "x86_64")]
+    if *AVX2 {
+        // SAFETY: the CPU has AVX2 (checked at run time); same sizes as above.
+        return unsafe { row_mls4_q8_avx2(rowq, rowsc, &act.q, &act.s, groups) };
+    }
     row_mls4_q8_scalar(rowq, rowsc, &act.q, &act.s, groups)
+}
+
+#[cfg(target_arch = "x86_64")]
+/// `MALLEUS_CPU_AVX2=0` keeps the scalar definition, for an A/B.
+static AVX2: LazyLock<bool> = LazyLock::new(|| {
+    std::arch::is_x86_feature_detected!("avx2") && std::env::var("MALLEUS_CPU_AVX2").map_or(true, |v| v != "0")
+});
+
+/// [`row_mls4_q8_scalar`] on AVX2 (#320): `maddubs` multiplies unsigned by signed bytes, so it gets |w| and
+/// sign(w)·x. |w| <= 8 and |x| <= 127 keep each pair sum inside i16, so the int32 sums are exact: same bits.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn row_mls4_q8_avx2(rowq: &[u8], rowsc: &[u16], q: &[i8], s: &[f32], groups: usize) -> f32 {
+    use std::arch::x86_64::*;
+    let mut total = 0f32;
+    let low = _mm_set1_epi8(0x0f);
+    let bias = _mm_set1_epi8(8);
+    let ones = _mm256_set1_epi16(1);
+    for (g, (&sx, &sw)) in s.iter().zip(rowsc).enumerate().take(groups) {
+        // SAFETY: group `g` holds 64 code bytes and 128 activations (checked by the caller's sizes).
+        unsafe {
+            let qp = rowq.as_ptr().add(g * 64);
+            let xp = q.as_ptr().add(g * 128);
+            let mut acc = _mm256_setzero_si256();
+            for c in 0..4 {
+                let b = _mm_loadu_si128(qp.add(c * 16).cast());
+                // Two's-complement nibbles: `(n ^ 8) - 8`. Low nibbles meet the 16 even activations, high the odd.
+                let lo = _mm_sub_epi8(_mm_xor_si128(_mm_and_si128(b, low), bias), bias);
+                let hi = _mm_sub_epi8(_mm_xor_si128(_mm_and_si128(_mm_srli_epi16::<4>(b), low), bias), bias);
+                let w = _mm256_set_m128i(hi, lo);
+                let x = _mm256_loadu_si256(xp.add(c * 32).cast());
+                let pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(w, w), _mm256_sign_epi8(x, w));
+                acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
+            }
+            let h = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256::<1>(acc));
+            let h = _mm_add_epi32(h, _mm_shuffle_epi32::<0b01_00_11_10>(h));
+            let h = _mm_add_epi32(h, _mm_shuffle_epi32::<0b10_11_00_01>(h));
+            total += _mm_cvtsi128_si32(h) as f32 * (sx * f16_bits(sw));
+        }
+    }
+    total
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -2238,6 +2284,31 @@ mod a8_tests {
             let a = row_mls4_q8_scalar(&q, &sc, &act.q, &act.s, groups);
             // SAFETY: dotprod checked above; the slices hold `groups` full groups.
             let b = unsafe { row_mls4_q8_sdot(&q, &sc, &act.q, &act.s, groups) };
+            assert_eq!(a.to_bits(), b.to_bits(), "seed {seed}");
+        }
+    }
+
+    /// AVX2 and the scalar definition give the same bits, extreme levels and activations included.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_matches_the_scalar_definition_bit_for_bit() {
+        if !*AVX2 {
+            return;
+        }
+        for seed in 1..40 {
+            let groups = 1 + (seed as usize % 16);
+            let (mut q, sc, mut x) = data(groups, seed);
+            if seed % 3 == 0 {
+                // Every nibble at -8 and activations at full scale: the widest pair sums `maddubs` sees.
+                q.iter_mut().for_each(|b| *b = 0x88);
+                x.iter_mut()
+                    .enumerate()
+                    .for_each(|(i, v)| *v = if i % 2 == 0 { 1.0 } else { -1.0 });
+            }
+            let act = Act::new(&x);
+            let a = row_mls4_q8_scalar(&q, &sc, &act.q, &act.s, groups);
+            // SAFETY: AVX2 checked above; the slices hold `groups` full groups.
+            let b = unsafe { row_mls4_q8_avx2(&q, &sc, &act.q, &act.s, groups) };
             assert_eq!(a.to_bits(), b.to_bits(), "seed {seed}");
         }
     }
