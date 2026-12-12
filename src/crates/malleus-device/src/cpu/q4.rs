@@ -1609,12 +1609,49 @@ fn dot_i8_4x8(w: &[f32], xt: &[f32], kk: usize) -> [[f32; 8]; 4] {
         // SAFETY: AVX checked at run time; `w` holds 4 * kk floats and `xt` 8 * kk.
         return unsafe { dot_i8_4x8_avx(w, xt, kk) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is in the aarch64 baseline; `w` holds 4 * kk floats and `xt` 8 * kk.
+        unsafe { dot_i8_4x8_neon(w, xt, kk) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    dot_i8_4x8_scalar(w, xt, kk)
+}
+
+/// The definition the SIMD forms reproduce.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn dot_i8_4x8_scalar(w: &[f32], xt: &[f32], kk: usize) -> [[f32; 8]; 4] {
     let mut v = [[0f32; 8]; 4];
     for (r, row) in v.iter_mut().enumerate() {
         for (j, acc) in row.iter_mut().enumerate() {
             for c in 0..kk {
                 *acc += w[r * kk + c] * xt[c * 8 + j];
             }
+        }
+    }
+    v
+}
+
+/// [`dot_i8_4x8_avx`] on NEON: two four-lane halves per row, `vmulq` then `vaddq` (never the fused form).
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_i8_4x8_neon(w: &[f32], xt: &[f32], kk: usize) -> [[f32; 8]; 4] {
+    use std::arch::aarch64::*;
+    let mut v = [[0f32; 8]; 4];
+    // SAFETY: c < kk, so every read is inside `w` (4 * kk) and `xt` (8 * kk); `o` is eight floats.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
+        for c in 0..kk {
+            let x0 = vld1q_f32(xt.as_ptr().add(c * 8));
+            let x1 = vld1q_f32(xt.as_ptr().add(c * 8 + 4));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let wv = vdupq_n_f32(*w.get_unchecked(r * kk + c));
+                acc[0] = vaddq_f32(acc[0], vmulq_f32(wv, x0));
+                acc[1] = vaddq_f32(acc[1], vmulq_f32(wv, x1));
+            }
+        }
+        for (o, a) in v.iter_mut().zip(acc) {
+            vst1q_f32(o.as_mut_ptr(), a[0]);
+            vst1q_f32(o.as_mut_ptr().add(4), a[1]);
         }
     }
     v
@@ -1671,6 +1708,7 @@ mod tests {
                 }
             }
             let v = dot_i8_4x8(&w, &xt, kk);
+            assert_eq!(v, dot_i8_4x8_scalar(&w, &xt, kk), "K {kk}: SIMD and scalar");
             for r in 0..4 {
                 for j in 0..8 {
                     let mut acc = 0f32;

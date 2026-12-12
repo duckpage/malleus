@@ -706,9 +706,22 @@ pub(crate) fn dot_mls4(rowq: &[u8], rowsc: &[u16], act: &Act, k: usize, groups: 
 /// [`dot_mls4`] of one row against several activation rows: `out[j] = dot_mls4(row, acts[j])`, bit for bit. On AVX2
 /// the nibbles are widened once per four tokens instead of once per token, which is what a prompt reuses (#310).
 pub(crate) fn dot_mls4_n(rowq: &[u8], rowsc: &[u16], acts: &[&Act], k: usize, groups: usize, out: &mut [f32]) {
-    // Only x86-64 has a four-token kernel; elsewhere every token takes the single dot.
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+    // AVX2 and `sdot` have a four-token kernel; elsewhere every token takes the single dot.
+    #[cfg_attr(not(any(target_arch = "x86_64", target_arch = "aarch64")), allow(unused_mut))]
     let mut j = 0;
+    #[cfg(target_arch = "aarch64")]
+    if *DOTPROD {
+        while j + 4 <= acts.len() {
+            let a = [acts[j], acts[j + 1], acts[j + 2], acts[j + 3]];
+            if a.iter().any(|x| x.q.is_empty()) {
+                break;
+            }
+            // SAFETY: the CPU has the dot-product extension; same sizes as the AVX2 call below.
+            let v = unsafe { rows4_mls4_q8_sdot(rowq, rowsc, a.map(|x| (&x.q[..], &x.s[..])), groups) };
+            out[j..j + 4].copy_from_slice(&v);
+            j += 4;
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     if *AVX2 {
         while j + 4 <= acts.len() {
@@ -852,6 +865,37 @@ unsafe fn row_mls4_q8_sdot(rowq: &[u8], rowsc: &[u16], q: &[i8], s: &[f32], grou
                 acc = vdotq_s32(acc, hi, vld1q_s8(xp.add(c * 32 + 16)));
             }
             total += vaddvq_s32(acc) as f32 * (sx * f16_bits(sw));
+        }
+    }
+    total
+}
+
+/// [`row_mls4_q8_sdot`] for four activation rows at once: the nibbles are split once for the four, each lane keeps
+/// that kernel's integer sums and per-group multiply-add, so the same bits.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,dotprod")]
+unsafe fn rows4_mls4_q8_sdot(rowq: &[u8], rowsc: &[u16], xs: [(&[i8], &[f32]); 4], groups: usize) -> [f32; 4] {
+    use std::arch::aarch64::*;
+    let mut total = [0f32; 4];
+    for (g, &sw) in rowsc.iter().enumerate().take(groups) {
+        // SAFETY: group `g` holds 64 code bytes and 128 activations in each row (checked by the caller's sizes).
+        unsafe {
+            let qp = rowq.as_ptr().add(g * 64);
+            let mut acc = [vdupq_n_s32(0); 4];
+            for c in 0..4 {
+                let b = vld1q_u8(qp.add(c * 16));
+                let lo = vshrq_n_s8::<4>(vreinterpretq_s8_u8(vshlq_n_u8::<4>(b)));
+                let hi = vshrq_n_s8::<4>(vreinterpretq_s8_u8(b));
+                for (acc, (q, _)) in acc.iter_mut().zip(&xs) {
+                    let xp = q.as_ptr().add(g * 128 + c * 32);
+                    *acc = vdotq_s32(*acc, lo, vld1q_s8(xp));
+                    *acc = vdotq_s32(*acc, hi, vld1q_s8(xp.add(16)));
+                }
+            }
+            let sw = f16_bits(sw);
+            for ((t, acc), (_, s)) in total.iter_mut().zip(acc).zip(&xs) {
+                *t += vaddvq_s32(acc) as f32 * (s[g] * sw);
+            }
         }
     }
     total
