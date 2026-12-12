@@ -90,6 +90,7 @@ fn not_found(msg: impl Into<String>) -> ApiError {
 
 /// The catalog entry and tokenizer a request selects. The id is resolved against the catalog only: a request body
 /// never names a filesystem path.
+#[derive(Clone)]
 struct Resolved {
     spec: Arc<ModelSpec>,
     chat: Arc<Chat>,
@@ -686,6 +687,7 @@ fn anthropic_messages_to_template(body: &Value) -> Result<(Value, Vec<Vec<u8>>),
     Ok((Value::Array(out), images))
 }
 
+#[derive(Clone)]
 struct Prepared {
     ids: Vec<u32>,
     /// Token sequences prompt lookup may draft from besides the prompt itself: the original text of the recent
@@ -714,6 +716,9 @@ struct Prepared {
     logprobs: bool,
     /// Number of top alternatives per token, capped at 20 like OpenAI; 0 = none.
     top_logprobs: usize,
+    /// Tokens the reasoning may take before the API closes it (#317); None when the request set no budget below
+    /// `max_tokens`, or its reasoning is not a `<think>` block the prompt opened.
+    think_budget: Option<usize>,
 }
 
 /// Token sequences of the message texts as the model will write them back. An agent reads a file through a
@@ -897,6 +902,10 @@ fn prepare(
     let max_tokens = (max_tokens.unwrap_or(st.cfg.max_tokens_default as u64) as usize).clamp(1, left);
     let sampling = sampling_from(body, thinking, &spec.sampling);
     let stops = stops_from(body);
+    let think_budget = (thinking && suffix.is_empty() && !chat.has_message_tokens())
+        .then(|| reasoning_budget(body))
+        .flatten()
+        .filter(|&b| b < max_tokens);
     Ok(Prepared {
         ids,
         drafts,
@@ -912,8 +921,21 @@ fn prepare(
         stops,
         logprobs: logprobs(body),
         top_logprobs: top_logprobs(body),
+        think_budget,
     })
 }
+
+/// The reasoning budget a request asks for, in either dialect: OpenAI-style `reasoning.max_tokens` or
+/// Anthropic-style `thinking.budget_tokens`.
+fn reasoning_budget(body: &Value) -> Option<usize> {
+    body["reasoning"]["max_tokens"]
+        .as_u64()
+        .or(body["thinking"]["budget_tokens"].as_u64())
+        .map(|b| b as usize)
+}
+
+/// Appended when the budget runs out inside the reasoning: a reason to stop, then the tag, so the model answers (#317).
+const BUDGET_CLOSE: &str = "\n\nThe reasoning budget is spent, so I answer now with what I have.\n</think>\n\n";
 
 /// Sampling parameters the way an OpenAI-style body asks for them; `thinking` picks the temperature/top_p defaults.
 /// The request's sampling: what the body sets, else the model's defaults (`SamplingDefaults`: its
@@ -977,6 +999,60 @@ struct Gen {
     logprobs_on: bool,
     /// The log-probability entries of the tokens consumed since the last piece was delivered, in order.
     logprobs: Vec<Logprob>,
+    /// Set while a reasoning budget is pending: the first request stops at the budget and this one goes on (#317).
+    cont: Option<Continuation>,
+    /// Tokens and seconds of the first request, once a continuation runs: the usage covers both.
+    first: Option<Finish>,
+}
+
+/// What a budgeted request needs to resume: a new request whose prompt is the old one plus everything generated,
+/// which the scheduler continues from the session's live state (the prompt extends the tokens it holds).
+struct Continuation {
+    st: Shared,
+    r: Resolved,
+    p: Prepared,
+    generated: Vec<u32>,
+}
+
+/// Submits `prompt` (the request's own, or it plus a budgeted reasoning and its continuation) for `max_tokens`.
+fn submit(
+    st: &AppState,
+    r: &Resolved,
+    p: &Prepared,
+    prompt: Vec<u32>,
+    max_tokens: usize,
+) -> Result<(mpsc::UnboundedReceiver<Event>, Arc<AtomicBool>), ApiError> {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    st.engine
+        .submit(Request {
+            model: r.spec.clone(),
+            prompt,
+            drafts: p.drafts.clone(),
+            images: p.images.clone(),
+            image_token: p.image_token,
+            max_tokens,
+            sampling: p.sampling.clone(),
+            stop_tokens: r.spec.eos.to_vec(),
+            logprobs: p.logprobs,
+            top_logprobs: p.top_logprobs,
+            // Where the next turn of this conversation can start over: the last `<|im_start|>` of a template that
+            // writes one (the qwen family), else the end of the conversation itself. Never past `tail`: the
+            // trailing tokens a no-think request is pre-filled with are not part of the conversation, so a state
+            // ending inside them is not a prefix of the next prompt and would only be restored never.
+            snapshot_at: {
+                let conv_end = p.ids.len() - p.tail;
+                r.chat
+                    .token_id("<|im_start|>")
+                    .and_then(|b| p.ids[..conv_end].iter().rposition(|&t| t == b))
+                    .filter(|&i| i > 0)
+                    .or((p.tail > 0 && conv_end > 0).then_some(conv_end))
+            },
+            cancel: cancel.clone(),
+            events: tx,
+        })
+        .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    Ok((rx, cancel))
 }
 
 /// Log-probability data of one generated token (OpenAI `logprobs.content[i]` minus the text, resolved at serialization).
@@ -1002,37 +1078,15 @@ enum Piece {
 }
 
 impl Gen {
-    fn start(st: &AppState, r: &Resolved, p: &Prepared) -> Result<Gen, ApiError> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        st.engine
-            .submit(Request {
-                model: r.spec.clone(),
-                prompt: p.ids.clone(),
-                drafts: p.drafts.clone(),
-                images: p.images.clone(),
-                image_token: p.image_token,
-                max_tokens: p.max_tokens,
-                sampling: p.sampling.clone(),
-                stop_tokens: r.spec.eos.to_vec(),
-                logprobs: p.logprobs,
-                top_logprobs: p.top_logprobs,
-                // Where the next turn of this conversation can start over: the last `<|im_start|>` of a template that
-                // writes one (the qwen family), else the end of the conversation itself. Never past `tail`: the
-                // trailing tokens a no-think request is pre-filled with are not part of the conversation, so a state
-                // ending inside them is not a prefix of the next prompt and would only be restored never.
-                snapshot_at: {
-                    let conv_end = p.ids.len() - p.tail;
-                    r.chat
-                        .token_id("<|im_start|>")
-                        .and_then(|b| p.ids[..conv_end].iter().rposition(|&t| t == b))
-                        .filter(|&i| i > 0)
-                        .or((p.tail > 0 && conv_end > 0).then_some(conv_end))
-                },
-                cancel: cancel.clone(),
-                events: tx,
-            })
-            .map_err(|e| ApiError(StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+    fn start(st: &Shared, r: &Resolved, p: &Prepared) -> Result<Gen, ApiError> {
+        let first_max = p.think_budget.unwrap_or(p.max_tokens);
+        let (rx, cancel) = submit(st, r, p, p.ids.clone(), first_max)?;
+        let cont = p.think_budget.map(|_| Continuation {
+            st: st.clone(),
+            r: r.clone(),
+            p: p.clone(),
+            generated: Vec::new(),
+        });
         Ok(Gen {
             rx,
             guard: CancelGuard(cancel),
@@ -1044,7 +1098,46 @@ impl Gen {
             cached_tokens: 0,
             logprobs_on: p.logprobs,
             logprobs: Vec::new(),
+            cont,
+            first: None,
         })
+    }
+
+    /// The first request of a budgeted one ended at the budget: resume it, closing the reasoning when it is still
+    /// open. Returns the text appended to the stream, if any.
+    fn resume(&mut self, c: Continuation, f: &Finish) -> Result<Option<String>, ApiError> {
+        let close = if self.text.contains(THINK_END) {
+            None
+        } else {
+            Some(BUDGET_CLOSE)
+        };
+        let close_ids = match close {
+            Some(t) => {
+                c.r.chat
+                    .encode(t)
+                    .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+            }
+            None => vec![],
+        };
+        let used = c.generated.len() + close_ids.len();
+        let left = c.p.max_tokens.saturating_sub(used);
+        let mut prompt = c.p.ids.clone();
+        prompt.extend_from_slice(&c.generated);
+        prompt.extend_from_slice(&close_ids);
+        let (rx, cancel) = submit(&c.st, &c.r, &c.p, prompt, left.max(1))?;
+        self.rx = rx;
+        self.guard = CancelGuard(cancel);
+        self.first = Some(Finish {
+            reason: f.reason,
+            prompt_tokens: f.prompt_tokens,
+            completion_tokens: used,
+            prefill_s: f.prefill_s,
+            decode_s: f.decode_s,
+        });
+        if let Some(t) = close {
+            self.text.push_str(t);
+        }
+        Ok(close.map(str::to_string))
     }
 
     async fn next(&mut self, chat: &Chat) -> Result<Piece, ApiError> {
@@ -1054,12 +1147,18 @@ impl Gen {
                     prompt_tokens,
                     cached_tokens,
                 }) => {
-                    self.prompt_tokens = prompt_tokens;
-                    self.cached_tokens = cached_tokens;
+                    // A continuation's prompt is this request's own plus its output: the usage keeps the first.
+                    if self.first.is_none() {
+                        self.prompt_tokens = prompt_tokens;
+                        self.cached_tokens = cached_tokens;
+                    }
                 }
                 Some(Event::Token { id: t, top }) => {
                     if self.stopped_by_string {
                         continue;
+                    }
+                    if let Some(c) = &mut self.cont {
+                        c.generated.push(t);
                     }
                     if let Some(p) = top
                         && self.logprobs_on
@@ -1098,6 +1197,24 @@ impl Gen {
                 Some(Event::Done(mut f)) => {
                     if self.stopped_by_string {
                         f.reason = FinishReason::Stop;
+                    }
+                    if f.reason == FinishReason::Length
+                        && let Some(c) = self.cont.take()
+                    {
+                        if let Some(text) = self.resume(c, &f)? {
+                            return Ok(Piece::Text {
+                                text,
+                                logprobs: std::mem::take(&mut self.logprobs),
+                            });
+                        }
+                        continue;
+                    }
+                    self.cont = None;
+                    if let Some(a) = self.first.take() {
+                        f.prompt_tokens = a.prompt_tokens;
+                        f.completion_tokens += a.completion_tokens;
+                        f.prefill_s += a.prefill_s;
+                        f.decode_s += a.decode_s;
                     }
                     return Ok(Piece::Done {
                         finish: f,
@@ -1407,6 +1524,7 @@ async fn completions(State(st): State<Shared>, h: HeaderMap, Json(body): Json<Va
         stops: stops_from(&body),
         logprobs: top_logprobs > 0,
         top_logprobs,
+        think_budget: None,
     };
     let id = format!("cmpl-{}-{}", now(), st.counter.fetch_add(1, Ordering::Relaxed));
     let model = r.spec.id.to_string();
@@ -1781,6 +1899,26 @@ async fn anthropic_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reasoning_budget_reads_both_dialects() {
+        assert_eq!(
+            reasoning_budget(&json!({ "reasoning": { "max_tokens": 1200 } })),
+            Some(1200)
+        );
+        assert_eq!(
+            reasoning_budget(&json!({ "thinking": { "type": "enabled", "budget_tokens": 2048 } })),
+            Some(2048)
+        );
+        assert_eq!(reasoning_budget(&json!({ "reasoning": { "effort": "high" } })), None);
+        assert_eq!(reasoning_budget(&json!({})), None);
+    }
+
+    #[test]
+    fn the_budget_close_ends_the_reasoning_block() {
+        assert!(BUDGET_CLOSE.trim_end().ends_with(THINK_END));
+        assert_eq!(BUDGET_CLOSE.matches(THINK_END).count(), 1);
+    }
 
     #[test]
     fn splitter_streams_reasoning_then_content() {
