@@ -101,3 +101,7 @@ router shape that model-management clients speak:
 | `POST /models/unload` | `{"model": id}`. Queued behind the request in flight, so a generation is never cut; the entry then reads `unloaded` and the device memory is back. |
 | `GET /models/sse` | The load and unload transitions as server-sent `model_status` frames, from the subscription on. |
 | `POST /models` | A download request: `501`, because the engine serves files converted on disk and makes no outbound connections. |
+
+A reasoning budget caps the reasoning, not the answer: `reasoning.max_tokens` (OpenAI style) or
+`thinking.budget_tokens` (Anthropic style). When the reasoning is still open at the budget, the engine closes it and
+the model answers with the tokens left of `max_tokens`, instead of ending with no answer (#317).
