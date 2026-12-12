@@ -17,7 +17,7 @@
 
 use rayon::prelude::*;
 
-use super::{Act, Args, dot_mls4, f16_round, pool, window};
+use super::{Act, Args, dot_mls4, dot_mls4_n, f16_round, pool, window};
 use crate::{DeviceError, Result};
 
 /// A typed window of a live allocation, read and written by index.
@@ -252,7 +252,7 @@ pub(super) fn hc_inject_norm(a: &mut Args) -> Result<()> {
     )?;
     let inj = view::<f32>(&mut k, inj, rows, "kernel `hc_inject_norm`, argument 3 (inj)")?;
     let w = view::<u16>(&mut k, w, c * h, "kernel `hc_inject_norm`, argument 4 (w)")?;
-    for r in 0..rows {
+    let row = |r: usize| {
         let (s, t) = (r % c, r / c);
         let f = inj.at(r);
         let mut ss = 0f32;
@@ -265,7 +265,9 @@ pub(super) fn hc_inject_norm(a: &mut Args) -> Result<()> {
         for j in 0..h {
             out.put(r * h + j, bf(x.at(r * h + j)) * inv * (bf(w.at(s * h + j)) + 1.0));
         }
-    }
+    };
+    // Rows are independent (each reads and writes its own row of x and out).
+    pool().install(|| (0..rows).into_par_iter().for_each(row));
     Ok(())
 }
 
@@ -329,20 +331,22 @@ pub(super) fn hc_mix(a: &mut Args) -> Result<()> {
     let m = view::<f32>(&mut k, m, t * h, "kernel `hc_mix`, argument 0 (mixed)")?;
     let u = view::<f32>(&mut k, u, t * c * h, "kernel `hc_mix`, argument 1 (u)")?;
     let xn = view::<f32>(&mut k, xn, t * c * h, "kernel `hc_mix`, argument 2 (xn)")?;
-    for idx in 0..t * h {
-        let (tt, j) = (idx / h, idx % h);
-        let b = tt * c * h + j;
-        let mut acc = 0f32;
-        for s in 0..c {
-            let uv = if inter {
-                u.at(tt * c * h + j * c + s)
-            } else {
-                u.at(b + s * h)
-            };
-            acc += sigmoid(uv) * xn.at(b + s * h);
-        }
-        m.put(idx, acc / c as f32);
-    }
+    pool().install(|| {
+        (0..t * h).into_par_iter().with_min_len(256).for_each(|idx| {
+            let (tt, j) = (idx / h, idx % h);
+            let b = tt * c * h + j;
+            let mut acc = 0f32;
+            for s in 0..c {
+                let uv = if inter {
+                    u.at(tt * c * h + j * c + s)
+                } else {
+                    u.at(b + s * h)
+                };
+                acc += sigmoid(uv) * xn.at(b + s * h);
+            }
+            m.put(idx, acc / c as f32);
+        })
+    });
     Ok(())
 }
 
@@ -1100,22 +1104,24 @@ pub(super) fn moe_act(a: &mut Args) -> Result<()> {
     let out = view::<f32>(&mut k, out, pairs * ii, "kernel `moe_act`, argument 0 (out)")?;
     let gu = view::<f32>(&mut k, gu, pairs * 2 * ii, "kernel `moe_act`, argument 1 (gu)")?;
     let sg = view::<i8>(&mut k, signs, 128, "kernel `moe_act`, argument 2 (signs)")?;
-    let mut buf = [0f32; 128];
-    for p in 0..pairs {
-        for b in 0..nb {
-            for (x, slot) in buf.iter_mut().enumerate() {
-                let g = gu.at(p * 2 * ii + b * 128 + x);
-                let u0 = gu.at(p * 2 * ii + ii + b * 128 + x);
-                let gs = if lim > 0.0 { g.min(lim) } else { g };
-                let u = if lim > 0.0 { u0.clamp(-lim, lim) } else { u0 };
-                *slot = gs / (1.0 + (-gs).exp()) * u * f32::from(sg.at(x));
+    pool().install(|| {
+        (0..pairs).into_par_iter().for_each(|p| {
+            let mut buf = [0f32; 128];
+            for b in 0..nb {
+                for (x, slot) in buf.iter_mut().enumerate() {
+                    let g = gu.at(p * 2 * ii + b * 128 + x);
+                    let u0 = gu.at(p * 2 * ii + ii + b * 128 + x);
+                    let gs = if lim > 0.0 { g.min(lim) } else { g };
+                    let u = if lim > 0.0 { u0.clamp(-lim, lim) } else { u0 };
+                    *slot = gs / (1.0 + (-gs).exp()) * u * f32::from(sg.at(x));
+                }
+                fwht128(&mut buf);
+                for (x, v) in buf.iter().enumerate() {
+                    out.put(p * ii + b * 128 + x, *v);
+                }
             }
-            fwht128(&mut buf);
-            for (x, v) in buf.iter().enumerate() {
-                out.put(p * ii + b * 128 + x, *v);
-            }
-        }
-    }
+        })
+    });
     Ok(())
 }
 
@@ -1271,4 +1277,447 @@ fn gemv_rows(
         });
     });
     Ok(())
+}
+
+// ----------------------------------------------------------------------------------------------------------------
+// The prompt path: the dense MLS4 GEMM and the MoE grouped by expert (#310). A weight row is widened once for every
+// token that reads it, instead of once per token in pieces of the decode width.
+
+/// Output rows a worker owns in [`gemm_mls4`]: their codes stay in L1/L2 while the token tiles go past.
+const GEMM_ROWS: usize = 16;
+/// Tokens a pass over a block of rows reads: their activations stay in L1/L2 while the rows go past.
+const GEMM_TOKENS: usize = 32;
+
+/// `void gemm_mls4` / `gemm_simd_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N,
+/// int K, int accumulate)`: out [T, N] (+)= xr [T, K] (rotated) by the MLS4 rows, as [`super::gemv_mls4`] but with
+/// every row read once for all T tokens.
+pub(super) fn gemm_mls4(a: &mut Args) -> Result<()> {
+    let (out, xr, q, sc) = (a.u64("out")?, a.u64("xr")?, a.u64("q")?, a.u64("sc")?);
+    let (t, n, kk) = (i(a, "T")?, i(a, "N")?, i(a, "K")?);
+    let accumulate = a.i32("accumulate")? != 0;
+    a.done()?;
+    if t == 0 || n == 0 || kk == 0 {
+        return Ok(());
+    }
+    let g = kk / 128;
+    let mut k = Vec::new();
+    let out = view::<f32>(&mut k, out, t * n, "kernel `gemm_mls4`, argument 0 (out)")?;
+    let xr = view::<f32>(&mut k, xr, t * kk, "kernel `gemm_mls4`, argument 1 (xr)")?;
+    let q = view::<u8>(&mut k, q, n * kk / 2, "kernel `gemm_mls4`, argument 2 (q)")?;
+    let sc = view::<u16>(&mut k, sc, n * g, "kernel `gemm_mls4`, argument 3 (sc)")?;
+    let acts: Vec<Act> = pool().install(|| {
+        (0..t)
+            .into_par_iter()
+            .map(|tt| Act::new(xr.slice(tt * kk, kk)))
+            .collect()
+    });
+    let acts: Vec<&Act> = acts.iter().collect();
+    pool().install(|| {
+        (0..n.div_ceil(GEMM_ROWS)).into_par_iter().for_each(|b| {
+            let mut v = [0f32; GEMM_TOKENS];
+            for t0 in (0..t).step_by(GEMM_TOKENS) {
+                let tile = &acts[t0..(t0 + GEMM_TOKENS).min(t)];
+                for row in b * GEMM_ROWS..((b + 1) * GEMM_ROWS).min(n) {
+                    let v = &mut v[..tile.len()];
+                    dot_mls4_n(q.slice(row * kk / 2, kk / 2), sc.slice(row * g, g), tile, kk, g, v);
+                    for (j, &y) in v.iter().enumerate() {
+                        let o = (t0 + j) * n + row;
+                        out.put(o, if accumulate { out.at(o) + y } else { y });
+                    }
+                }
+            }
+        });
+    });
+    Ok(())
+}
+
+/// `void moe_sort(int* offs, int* perm, int* pos, int* tiles, int* ntiles, const int* ids, int P, int E1, int BM,
+/// int BM2, int OFF2)`: the P (token, slot) pairs grouped by expert, in pair order within an expert.
+pub(super) fn moe_sort(a: &mut Args) -> Result<()> {
+    let (offs, perm, pos, tiles, ntiles, ids) = (
+        a.u64("offs")?,
+        a.u64("perm")?,
+        a.u64("pos")?,
+        a.u64("tiles")?,
+        a.u64("ntiles")?,
+        a.u64("ids")?,
+    );
+    let (p, e1, bm, bm2, off2) = (i(a, "P")?, i(a, "E1")?, i(a, "BM")?, i(a, "BM2")?, i(a, "OFF2")?);
+    a.done()?;
+    let mut k = Vec::new();
+    let ids = view::<i32>(&mut k, ids, p, "kernel `moe_sort`, argument 5 (ids)")?;
+    let mut cnt = vec![0usize; e1];
+    for pp in 0..p {
+        let e = ids.at(pp);
+        if e < 0 || e as usize >= e1 {
+            return Err(DeviceError::new(format!(
+                "kernel `moe_sort`: expert {e} of pair {pp} past E1 = {e1}"
+            )));
+        }
+        cnt[e as usize] += 1;
+    }
+    let (mut t1, mut t2) = (Vec::new(), Vec::new());
+    let mut start = vec![0usize; e1 + 1];
+    for e in 0..e1 {
+        start[e + 1] = start[e] + cnt[e];
+        let mut r = 0;
+        if bm2 > 0 {
+            while r + bm <= cnt[e] {
+                t1.push([e as i32, r as i32]);
+                r += bm;
+            }
+            while r < cnt[e] {
+                t2.push([e as i32, r as i32]);
+                r += bm2;
+            }
+        } else {
+            while r < cnt[e] {
+                t1.push([e as i32, r as i32]);
+                r += bm.max(1);
+            }
+        }
+    }
+    let offs = view::<i32>(&mut k, offs, e1 + 1, "kernel `moe_sort`, argument 0 (offs)")?;
+    let perm = view::<i32>(&mut k, perm, p, "kernel `moe_sort`, argument 1 (perm)")?;
+    let pos = view::<i32>(&mut k, pos, p, "kernel `moe_sort`, argument 2 (pos)")?;
+    let need = if t2.is_empty() {
+        2 * t1.len()
+    } else {
+        (2 * off2 + 2 * t2.len()).max(2 * t1.len())
+    };
+    let tiles = view::<i32>(&mut k, tiles, need.max(1), "kernel `moe_sort`, argument 3 (tiles)")?;
+    let ntiles = view::<i32>(&mut k, ntiles, 2, "kernel `moe_sort`, argument 4 (ntiles)")?;
+    for (e, &o) in start.iter().enumerate() {
+        offs.put(e, o as i32);
+    }
+    for (x, [e, r]) in t1.iter().enumerate() {
+        tiles.put(2 * x, *e);
+        tiles.put(2 * x + 1, *r);
+    }
+    for (x, [e, r]) in t2.iter().enumerate() {
+        tiles.put(2 * off2 + 2 * x, *e);
+        tiles.put(2 * off2 + 2 * x + 1, *r);
+    }
+    ntiles.put(0, t1.len() as i32);
+    ntiles.put(1, t2.len() as i32);
+    let mut fill = start;
+    for pp in 0..p {
+        let e = ids.at(pp) as usize;
+        let r = fill[e];
+        fill[e] += 1;
+        perm.put(r, pp as i32);
+        pos.put(pp, r as i32);
+    }
+    Ok(())
+}
+
+/// `void moe_gather_f32(float* xg, const float* xr, const int* perm, int slots, int P, int K)`:
+/// xg[r] = xr[perm[r] / slots].
+pub(super) fn moe_gather_f32(a: &mut Args) -> Result<()> {
+    let (xg, xr, perm) = (a.u64("xg")?, a.u64("xr")?, a.u64("perm")?);
+    let (slots, p, kk) = (i(a, "slots")?, i(a, "P")?, i(a, "K")?);
+    a.done()?;
+    let mut k = Vec::new();
+    let perm = view::<i32>(&mut k, perm, p, "kernel `moe_gather_f32`, argument 2 (perm)")?;
+    let tokens = (0..p)
+        .map(|r| perm.at(r).max(0) as usize / slots.max(1))
+        .max()
+        .map_or(0, |m| m + 1);
+    let xr = view::<f32>(&mut k, xr, tokens * kk, "kernel `moe_gather_f32`, argument 1 (xr)")?;
+    let xg = view::<f32>(&mut k, xg, p * kk, "kernel `moe_gather_f32`, argument 0 (xg)")?;
+    pool().install(|| {
+        (0..p).into_par_iter().for_each(|r| {
+            let src = xr.slice(perm.at(r).max(0) as usize / slots.max(1) * kk, kk);
+            for (j, &v) in src.iter().enumerate() {
+                xg.put(r * kk + j, v);
+            }
+        });
+    });
+    Ok(())
+}
+
+/// `void moe_gemm_expert(float* out, const float* xg, const uint8_t* q, const __half* sc, const int* offs,
+/// const int2* tiles, const int* ntiles, int N, int K)`: out[r] = W_e xg[r] for the rows r of every expert e the
+/// tiles name, each expert row read once for all the pairs routed to it.
+pub(super) fn moe_gemm_expert(a: &mut Args) -> Result<()> {
+    let (out, xg, q, sc, offs, tiles, ntiles) = (
+        a.u64("out")?,
+        a.u64("xg")?,
+        a.u64("q")?,
+        a.u64("sc")?,
+        a.u64("offs")?,
+        a.u64("tiles")?,
+        a.u64("ntiles")?,
+    );
+    let (n, kk) = (i(a, "N")?, i(a, "K")?);
+    a.done()?;
+    let g = kk / 128;
+    let mut k = Vec::new();
+    let nt = view::<i32>(&mut k, ntiles, 1, "kernel `moe_gemm_expert`, argument 6 (ntiles)")?
+        .at(0)
+        .max(0) as usize;
+    let tiles = view::<i32>(
+        &mut k,
+        tiles,
+        (2 * nt).max(1),
+        "kernel `moe_gemm_expert`, argument 5 (tiles)",
+    )?;
+    let mut experts: Vec<usize> = (0..nt).map(|x| tiles.at(2 * x).max(0) as usize).collect();
+    experts.dedup();
+    let Some(&emax) = experts.iter().max() else {
+        return Ok(());
+    };
+    let offs = view::<i32>(&mut k, offs, emax + 2, "kernel `moe_gemm_expert`, argument 4 (offs)")?;
+    let rows = offs.at(emax + 1).max(0) as usize;
+    let xg = view::<f32>(&mut k, xg, rows * kk, "kernel `moe_gemm_expert`, argument 1 (xg)")?;
+    let out = view::<f32>(&mut k, out, rows * n, "kernel `moe_gemm_expert`, argument 0 (out)")?;
+    let q = view::<u8>(
+        &mut k,
+        q,
+        (emax + 1) * n * kk / 2,
+        "kernel `moe_gemm_expert`, argument 2 (q)",
+    )?;
+    let sc = view::<u16>(
+        &mut k,
+        sc,
+        (emax + 1) * n * g,
+        "kernel `moe_gemm_expert`, argument 3 (sc)",
+    )?;
+    let acts: Vec<Act> = pool().install(|| {
+        (0..rows)
+            .into_par_iter()
+            .map(|r| Act::new(xg.slice(r * kk, kk)))
+            .collect()
+    });
+    let acts: Vec<&Act> = acts.iter().collect();
+    let blocks = n.div_ceil(GEMM_ROWS);
+    pool().install(|| {
+        (0..experts.len() * blocks).into_par_iter().for_each(|w| {
+            let (e, b) = (experts[w / blocks], w % blocks);
+            let (r0, r1) = (offs.at(e).max(0) as usize, offs.at(e + 1).max(0) as usize);
+            let mut v = [0f32; GEMM_TOKENS];
+            for t0 in (r0..r1).step_by(GEMM_TOKENS) {
+                let tile = &acts[t0..(t0 + GEMM_TOKENS).min(r1)];
+                for row in b * GEMM_ROWS..((b + 1) * GEMM_ROWS).min(n) {
+                    let r = e * n + row;
+                    let v = &mut v[..tile.len()];
+                    dot_mls4_n(q.slice(r * kk / 2, kk / 2), sc.slice(r * g, g), tile, kk, g, v);
+                    for (j, &y) in v.iter().enumerate() {
+                        out.put((t0 + j) * n + row, y);
+                    }
+                }
+            }
+        });
+    });
+    Ok(())
+}
+
+/// `void moe_combine(float* x, const float* y, const float* w, const int* pos, int slots, int N, int accumulate)`:
+/// x[t] (+)= sum_s w[t, s] * y[pos[t, s]], one token per `blockIdx.x`.
+pub(super) fn moe_combine(a: &mut Args) -> Result<()> {
+    let t = a.rows();
+    let (x, y, w, pos) = (a.u64("x")?, a.u64("y")?, a.u64("w")?, a.u64("pos")?);
+    let (slots, n) = (i(a, "slots")?, i(a, "N")?);
+    let accumulate = a.i32("accumulate")? != 0;
+    a.done()?;
+    let mut k = Vec::new();
+    let pos = view::<i32>(&mut k, pos, t * slots, "kernel `moe_combine`, argument 3 (pos)")?;
+    let w = view::<f32>(&mut k, w, t * slots, "kernel `moe_combine`, argument 2 (w)")?;
+    let rows = (0..t * slots)
+        .map(|p| pos.at(p).max(0) as usize)
+        .max()
+        .map_or(0, |m| m + 1);
+    let y = view::<f32>(&mut k, y, rows * n, "kernel `moe_combine`, argument 1 (y)")?;
+    let x = view::<f32>(&mut k, x, t * n, "kernel `moe_combine`, argument 0 (x)")?;
+    pool().install(|| {
+        (0..t).into_par_iter().for_each(|tt| {
+            for c in 0..n {
+                let mut acc = 0f32;
+                for s in 0..slots {
+                    acc += w.at(tt * slots + s) * y.at(pos.at(tt * slots + s).max(0) as usize * n + c);
+                }
+                let o = tt * n + c;
+                x.put(o, if accumulate { x.at(o) + acc } else { acc });
+            }
+        });
+    });
+    Ok(())
+}
+
+/// `void gemm_mls8` / `gemm_simd_mls8(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N,
+/// int K, int accumulate)`: out [T, N] (+)= sc[n] * sum_k q[n, k] * xr[t, k], in f32 as the GPU's SIMD GEMM (the MLS8
+/// prefill copy is there for prompt quality). Each token keeps the sum of `gemv_mls8`, in ascending k with the
+/// product and the sum rounded apart, so the result is that kernel's bit for bit: the lanes run over eight tokens and
+/// four rows, never over k (an eight-lane sum over k moved the golden by more than its noise).
+pub(super) fn gemm_mls8(a: &mut Args) -> Result<()> {
+    let (out, xr, q, sc) = (a.u64("out")?, a.u64("xr")?, a.u64("q")?, a.u64("sc")?);
+    let (t, n, kk) = (i(a, "T")?, i(a, "N")?, i(a, "K")?);
+    let accumulate = a.i32("accumulate")? != 0;
+    a.done()?;
+    if t == 0 || n == 0 || kk == 0 {
+        return Ok(());
+    }
+    let mut k = Vec::new();
+    let out = view::<f32>(&mut k, out, t * n, "kernel `gemm_mls8`, argument 0 (out)")?;
+    let xr = view::<f32>(&mut k, xr, t * kk, "kernel `gemm_mls8`, argument 1 (xr)")?;
+    let q = view::<i8>(&mut k, q, n * kk, "kernel `gemm_mls8`, argument 2 (q)")?;
+    let sc = view::<f32>(&mut k, sc, n, "kernel `gemm_mls8`, argument 3 (sc)")?;
+    // The tokens in tiles of eight, transposed once for every row: xt[tile][k][token], zero past T.
+    let tiles = t.div_ceil(8);
+    let mut xt = vec![0f32; tiles * kk * 8];
+    pool().install(|| {
+        xt.par_chunks_mut(kk * 8).enumerate().for_each(|(tile, dst)| {
+            for j in 0..8.min(t - tile * 8) {
+                for (c, &v) in xr.slice((tile * 8 + j) * kk, kk).iter().enumerate() {
+                    dst[c * 8 + j] = v;
+                }
+            }
+        })
+    });
+    pool().install(|| {
+        (0..n.div_ceil(GEMM_ROWS)).into_par_iter().for_each(|b| {
+            let rows = b * GEMM_ROWS..((b + 1) * GEMM_ROWS).min(n);
+            let mut wf = vec![0f32; kk * 4];
+            for r0 in rows.clone().step_by(4) {
+                let nr = (r0 + 4).min(rows.end) - r0;
+                for r in 0..4 {
+                    let code = q.slice((r0 + r.min(nr - 1)) * kk, kk);
+                    for (w, &c) in wf[r * kk..(r + 1) * kk].iter_mut().zip(code) {
+                        *w = f32::from(c);
+                    }
+                }
+                for tile in 0..tiles {
+                    let (t0, nt) = (tile * 8, 8.min(t - tile * 8));
+                    let v = dot_i8_4x8(&wf, &xt[tile * kk * 8..(tile + 1) * kk * 8], kk);
+                    for r in 0..nr {
+                        for j in 0..nt {
+                            let (o, y) = ((t0 + j) * n + r0 + r, v[r][j] * sc.at(r0 + r));
+                            out.put(o, if accumulate { out.at(o) + y } else { y });
+                        }
+                    }
+                }
+            }
+        });
+    });
+    Ok(())
+}
+
+/// `v[r][j] = sum_k w[r * K + k] * xt[k * 8 + j]`, in ascending k with the product and the sum rounded apart.
+fn dot_i8_4x8(w: &[f32], xt: &[f32], kk: usize) -> [[f32; 8]; 4] {
+    #[cfg(target_arch = "x86_64")]
+    if *AVX {
+        // SAFETY: AVX checked at run time; `w` holds 4 * kk floats and `xt` 8 * kk.
+        return unsafe { dot_i8_4x8_avx(w, xt, kk) };
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // SAFETY: NEON is in the aarch64 baseline; `w` holds 4 * kk floats and `xt` 8 * kk.
+        unsafe { dot_i8_4x8_neon(w, xt, kk) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    dot_i8_4x8_scalar(w, xt, kk)
+}
+
+/// The definition the SIMD forms reproduce.
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn dot_i8_4x8_scalar(w: &[f32], xt: &[f32], kk: usize) -> [[f32; 8]; 4] {
+    let mut v = [[0f32; 8]; 4];
+    for (r, row) in v.iter_mut().enumerate() {
+        for (j, acc) in row.iter_mut().enumerate() {
+            for c in 0..kk {
+                *acc += w[r * kk + c] * xt[c * 8 + j];
+            }
+        }
+    }
+    v
+}
+
+/// [`dot_i8_4x8_avx`] on NEON: two four-lane halves per row, `vmulq` then `vaddq` (never the fused form).
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_i8_4x8_neon(w: &[f32], xt: &[f32], kk: usize) -> [[f32; 8]; 4] {
+    use std::arch::aarch64::*;
+    let mut v = [[0f32; 8]; 4];
+    // SAFETY: c < kk, so every read is inside `w` (4 * kk) and `xt` (8 * kk); `o` is eight floats.
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 2]; 4];
+        for c in 0..kk {
+            let x0 = vld1q_f32(xt.as_ptr().add(c * 8));
+            let x1 = vld1q_f32(xt.as_ptr().add(c * 8 + 4));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let wv = vdupq_n_f32(*w.get_unchecked(r * kk + c));
+                acc[0] = vaddq_f32(acc[0], vmulq_f32(wv, x0));
+                acc[1] = vaddq_f32(acc[1], vmulq_f32(wv, x1));
+            }
+        }
+        for (o, a) in v.iter_mut().zip(acc) {
+            vst1q_f32(o.as_mut_ptr(), a[0]);
+            vst1q_f32(o.as_mut_ptr().add(4), a[1]);
+        }
+    }
+    v
+}
+
+#[cfg(target_arch = "x86_64")]
+static AVX: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::arch::is_x86_feature_detected!("avx") && std::env::var("MALLEUS_CPU_AVX2").map_or(true, |v| v != "0")
+});
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+unsafe fn dot_i8_4x8_avx(w: &[f32], xt: &[f32], kk: usize) -> [[f32; 8]; 4] {
+    use std::arch::x86_64::*;
+    let mut acc = [_mm256_setzero_ps(); 4];
+    for c in 0..kk {
+        // SAFETY: c < kk, so every read is inside `w` (4 * kk) and `xt` (8 * kk).
+        unsafe {
+            let x = _mm256_loadu_ps(xt.as_ptr().add(c * 8));
+            for (r, acc) in acc.iter_mut().enumerate() {
+                let wv = _mm256_broadcast_ss(&*w.as_ptr().add(r * kk + c));
+                *acc = _mm256_add_ps(*acc, _mm256_mul_ps(wv, x));
+            }
+        }
+    }
+    let mut v = [[0f32; 8]; 4];
+    for (o, a) in v.iter_mut().zip(acc) {
+        // SAFETY: `o` is eight floats.
+        unsafe { _mm256_storeu_ps(o.as_mut_ptr(), a) };
+    }
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The MLS8 prompt dot is `gemv_mls8`'s sum, bit for bit: ascending k, product and sum rounded apart.
+    #[test]
+    fn the_int8_prompt_dot_is_the_gemv_sum_bit_for_bit() {
+        let mut st = 7u64;
+        let mut rnd = || {
+            st = st.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (st >> 33) as u32
+        };
+        for &kk in &[64usize, 2048] {
+            let code: Vec<i8> = (0..4 * kk).map(|_| (rnd() % 255) as i32 as i8).collect();
+            let x: Vec<f32> = (0..8 * kk).map(|_| (rnd() % 2001) as f32 / 1000.0 - 1.0).collect();
+            let w: Vec<f32> = code.iter().map(|&c| f32::from(c)).collect();
+            let mut xt = vec![0f32; 8 * kk];
+            for j in 0..8 {
+                for c in 0..kk {
+                    xt[c * 8 + j] = x[j * kk + c];
+                }
+            }
+            let v = dot_i8_4x8(&w, &xt, kk);
+            assert_eq!(v, dot_i8_4x8_scalar(&w, &xt, kk), "K {kk}: SIMD and scalar");
+            for r in 0..4 {
+                for j in 0..8 {
+                    let mut acc = 0f32;
+                    for c in 0..kk {
+                        acc += f32::from(code[r * kk + c]) * x[j * kk + c];
+                    }
+                    assert_eq!(acc.to_bits(), v[r][j].to_bits(), "K {kk} row {r} token {j}");
+                }
+            }
+        }
+    }
 }

@@ -51,7 +51,7 @@ engine behaves as if the variable were unset. Defaults that depend on the model 
 
 | Variable | Values (default) | What it does |
 |---|---|---|
-| `MALLEUS_PREFILL_CHUNK` | tokens, default `16384` with hyper-connections else `2048` | Tokens per prompt-processing chunk; the expert weights are streamed once per chunk. The working set grows with it (about 1 MiB per token on Flash-Next), and the memory plan counts it. |
+| `MALLEUS_PREFILL_CHUNK` | tokens, default `16384` with hyper-connections else `2048`; on the CPU `512` with hyper-connections, the other families in pieces of 6 | Tokens per prompt-processing chunk; the expert weights are streamed once per chunk. The working set grows with it (about 1 MiB per token on Flash-Next), and the memory plan counts it. |
 | `MALLEUS_PREFILL_QUANTUM` | tokens, default: the chunk with one slot, `min(chunk, 256)` with more | Prompt tokens processed per step when several sessions take turns: it is what a decoding session waits for, so a neighbour gets one token every `quantum / prefill_rate` seconds (measured on Qwen3.8-27B: 11 s at 2048, 1.5 s at 256, 0.9 s at 128, and 256 loses nothing on the prefill alone while 128 loses 13 %). |
 | `MALLEUS_IMAGE_CACHE_MIB` | MiB, default 128, 0 turns it off | Device memory for the images encoded last, so an image already in the conversation is not encoded again on every turn (#300): ~4 MB an image on Qwen4 at 1976 patches. Not part of the memory plan. |
 | `MALLEUS_VISION_WMMA` | `1` (default) or `0` | The Qwen vision tower's GEMMs and attention on WMMA, f16 operands (#301): 7.8 s → 0.96 s for a 1976-patch image on gfx1150. `0` keeps the scalar kernels, for an A/B. |

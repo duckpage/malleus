@@ -2088,9 +2088,12 @@ impl Model {
         n_logits: usize,
         inserts: &[(usize, &DeviceBuffer)],
     ) -> Result<Vec<f32>> {
-        // The CPU backend carries the decode kernels (up to GEMV_MAX_T rows, the width of a speculative verify) and
-        // none of the prefill GEMMs: a longer input goes through in pieces of that width, whoever the caller is.
-        if malleus_device::active() == malleus_device::Kind::Cpu && tokens.len() > GEMV_MAX_T && self.inkling2.is_none()
+        // The CPU backend carries the prompt kernels of the hyper-connection family only (#310); the other families
+        // go through in pieces of the decode width (GEMV_MAX_T rows, a speculative verify), whoever the caller is.
+        if malleus_device::active() == malleus_device::Kind::Cpu
+            && tokens.len() > GEMV_MAX_T
+            && self.inkling2.is_none()
+            && (self.cfg.hc.is_none() || !inserts.is_empty())
         {
             ensure!(
                 inserts.is_empty(),
