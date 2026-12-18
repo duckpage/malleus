@@ -125,7 +125,8 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 - **Every model page covers every supported platform**: today gfx1150, gfx1151 and gfx90c (SIMD kernels, no WMMA), the CPU when it lands. For each
   one the page says whether the model runs there and with what numbers, which file format fits that hardware best
   (MLS4, MLS2, an MLS8 prefill copy, ...), and, when the model does not fit that platform's memory, that it does not
-  and why. No platform is left unmentioned: a model goes public on Hugging Face only once its page covers them all.
+  and why. No platform is left unmentioned: a platform not measured yet says "not measured", and is measured after the
+  publication when it needs the download (gfx1150 does).
 - **Every model page and the index say how the model degrades as the context grows.** Long context is the project's
   objective, and keeping the slowdown small is half of it: a page gives prefill and decode at a short context and at
   the deepest one measured (as a share of the short one), and the recall at depth (`bench/needle.py`), with the
@@ -166,6 +167,10 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 - **The name says which one it is**: `<model>-mls4.malleus` for a single copy, `<model>-mls4-mls8.malleus` for
   the double one. The converter warns when the name and the content disagree; never hide a second copy behind a
   name that does not say so.
+- **One Hugging Face repo per model, named after the model only** (`duckpage/<model>`, e.g. `duckpage/hy4-flash`):
+  every file of that model (MLS4, MLS2, banded, an MLS8 prefill copy) goes in the same repo under its own name,
+  and the card lists them. Never put the format in the repo name: the older `duckpage/<model>-mls4` repos predate
+  this rule. `malleus pull` still expects one `.malleus` per repo, so a second file needs `pull` to choose by file name.
 - Prepare model files on the big disk (`/srv/llm/models`), keep **only the model in production** on the fast one
   (`/srv/containers/aitools/models`). When swapping the production model, move the old file back to the big disk
   first.
@@ -174,11 +179,13 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 
 - `malleus golden` (KL / argmax / top-1 against the reference blobs). Where possible, aim for
   **bitwise-identical** and verify it.
-- **Every published model file is measured against the bf16 checkpoint of the same weights**, at the token level
-  (`golden`) and on tasks (`bench/task_compare.py` on `bench/code-set.jsonl`, our file against bf16 served
-  elsewhere), as in [docs/quality.md](docs/quality.md#against-bf16). **No model goes public on Hugging Face
-  without the task comparison**, and its Hugging Face card carries the result; a draft page without it says
-  "not measured".
+- **One requirement to publish a model file on Hugging Face: at least one test on real tasks, on one platform,
+  against the cloud model of the same weights at fp8 or above** (#357). Either `bench/task_compare.py` on
+  `bench/code-set.jsonl` or an agent task from `bench/agent/`. bf16 is preferred when a provider serves it; many
+  models are served only at fp8, which is enough. The card names the reference's precision and carries the result.
+- **Recommended, not required:** the token level against bf16 (`golden`, see
+  [docs/quality.md](docs/quality.md#against-bf16)), every platform and the numbers at depth. What is not measured
+  says "not measured" on the page and on the card.
 - `malleus spec-exact` for changes to the decode kernels, the verify or the rollback: every row of a speculative
   verify, and every token committed through the speculative loop, must stay **bit-identical** to the serial
   step (it exits non-zero otherwise). Drafts only propose; the text at temperature 0 must not depend on them.

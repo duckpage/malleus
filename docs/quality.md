@@ -20,17 +20,20 @@ They run on both architectures; the golden blobs are published next to the model
 
 ## Against bf16
 
-Every published file (a new model, a new conversion, a new calibration) is compared with the bf16 checkpoint of the
-**same** weights, at both levels:
+Every published file (a new model, a new conversion, a new calibration) is compared with the cloud model of the
+**same** weights at fp8 or above, bf16 where a provider serves it. The task level is required, the token level
+recommended:
 
 | Level | Gates | Reference | What it answers |
 |---|---|---|---|
 | Tokens | `golden`, and `eval` where its blobs exist | bf16 logits from `scripts/golden.py`, or `scripts/ref_layerwise.py` when the model does not fit | how far the file drifted |
-| Tasks | `task_compare` on `bench/code-set.jsonl` (`--n 3 --think`); `session_replay` when a failed session is on record | the bf16 checkpoint served by a provider pinned to bf16 with no fallback (`"provider": {"quantizations": ["bf16"], "allow_fallbacks": false}`) | whether the drift costs work, and whose limit a failure is |
+| Tasks | `task_compare` on `bench/code-set.jsonl` (`--n 3 --think`), or an agent task from `bench/agent/`; `session_replay` when a failed session is on record | the bf16 checkpoint served by a provider pinned to bf16 with no fallback (`"provider": {"quantizations": ["bf16"], "allow_fallbacks": false}`); when no provider serves bf16, fp8 (never below), pinned the same way | whether the drift costs work, and whose limit a failure is |
 
-- **The task level decides the publication.** A file goes public on Hugging Face only after its task comparison
-  with bf16; the token level is the diagnosis and the regression gate for engine changes, not the verdict on a
-  file.
+- **The task level decides the publication** (#357). A file goes public on Hugging Face after at least one test on
+  real tasks, on one platform: `task_compare` on `bench/code-set.jsonl`, or an agent task from `bench/agent/`
+  (#345). The reference is the cloud model at fp8 or above, bf16 when a provider serves it, named on the card. The
+  token level is the diagnosis and the regression gate for engine changes, not the verdict on a file; the other
+  platforms are measured after the publication when they need the download.
 - The **Hugging Face model card** carries the task comparison: the task set, the answers per task, the settings
   (sampling, token limit, thinking), the scores of both arms with the kind of failure, the date, the engine
   version and the machine.
