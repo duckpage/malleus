@@ -78,10 +78,10 @@ impl Layout {
         &self.dir
     }
 
-    /// The file a model id names: `<dir>/<id>.malleus`, with the id validated first, so nothing a catalogue or a
-    /// command line says can reach outside the directory.
-    pub fn path(&self, id: &str) -> Result<PathBuf> {
-        let id = model_id(id)?;
+    /// The file a model names: `<dir>/<name>.malleus`, where `<name>` is the file part of `<model>/<file>` (or the
+    /// model itself), validated first so nothing a catalogue or a command line says can reach outside the directory.
+    pub fn path(&self, said: &str) -> Result<PathBuf> {
+        let id = local_id(said)?;
         Ok(self.dir.join(format!("{id}.{EXT}")))
     }
 
@@ -154,6 +154,54 @@ pub fn model_id(said: &str) -> Result<String> {
         bail!("`{said}` is not a model name: letters, digits, `-`, `_` and `.` only");
     }
     Ok(id.to_string())
+}
+
+/// What a user names on the channel: a repo, `duckpage/<model>`, and optionally one file of it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    /// The repo without the owner.
+    pub repo: String,
+    /// The file without the extension, when one was named.
+    pub file: Option<String>,
+}
+
+/// `<model>`, `<model>/<file>` or either with `duckpage/` in front; the file may carry `.malleus`. Each part is one
+/// path component under the rules of `model_id`.
+pub fn target(said: &str) -> Result<Target> {
+    let rest = said.strip_prefix(&format!("{OWNER}/")).unwrap_or(said);
+    let (repo, file) = match rest.split_once('/') {
+        Some((r, f)) => (r, Some(f)),
+        None => (rest, None),
+    };
+    let repo = model_id(repo).with_context(|| format!("`{said}`"))?;
+    let file = match file {
+        Some(f) => {
+            let f = f.strip_suffix(&format!(".{EXT}")).unwrap_or(f);
+            Some(model_id(f).with_context(|| format!("`{said}`"))?)
+        }
+        None => None,
+    };
+    Ok(Target { repo, file })
+}
+
+/// The name a model has in the models directory: the file part when one was named, else the model.
+pub fn local_id(said: &str) -> Result<String> {
+    let t = target(said)?;
+    Ok(t.file.unwrap_or(t.repo))
+}
+
+/// The file stem of a catalogued `.malleus`: what it is called in the models directory.
+fn stem(name: &str) -> &str {
+    name.strip_suffix(&format!(".{EXT}")).unwrap_or(name)
+}
+
+/// The repo the channel answered for `duckpage/<asked>`: the same one, or the one it was renamed to, which must
+/// still be ours and a plain name.
+fn accepted_repo(asked: &str, answered: &str) -> bool {
+    answered == format!("{OWNER}/{asked}")
+        || answered
+            .strip_prefix(&format!("{OWNER}/"))
+            .is_some_and(|id| model_id(id).is_ok_and(|v| v == id))
 }
 
 /// A file name out of the channel's catalogue is untrusted input: one plain name, a model file, nothing else.
@@ -332,20 +380,41 @@ pub struct RemoteModel {
 }
 
 impl RemoteModel {
-    /// The model's name without the owner: what the file is called in the models directory.
+    /// The model's name without the owner.
     fn id(&self) -> &str {
         self.repo.rsplit('/').next().unwrap_or(&self.repo)
     }
 
-    /// The model's weights: exactly one `.malleus`, which is the shape `convert` publishes.
-    fn weights(&self) -> Result<&RemoteFile> {
-        let mut files = self.files.iter().filter(|f| f.name.ends_with(&format!(".{EXT}")));
-        let (Some(one), None) = (files.next(), files.next()) else {
-            bail!(
-                "{} has {} .{EXT} files; this CLI expects one",
-                self.repo,
-                self.files.iter().filter(|f| f.name.ends_with(EXT)).count()
-            );
+    /// How a user pulls one file of this repo: the bare name when the file is named like the repo, else
+    /// `<model>/<file>`.
+    fn pull_name(&self, file: &RemoteFile) -> String {
+        let s = stem(&file.name);
+        if s == self.id() {
+            s.to_string()
+        } else {
+            format!("{}/{s}", self.id())
+        }
+    }
+
+    /// The weights to fetch: the named file, or the repo's only `.malleus`. A repo holds every file of one model
+    /// (MLS4, MLS2, banded), so with several and none named the answer lists them.
+    fn pick(&self, file: Option<&str>) -> Result<&RemoteFile> {
+        let malleus: Vec<&RemoteFile> = self
+            .files
+            .iter()
+            .filter(|f| f.name.ends_with(&format!(".{EXT}")))
+            .collect();
+        let names = || malleus.iter().map(|f| self.pull_name(f)).collect::<Vec<_>>().join(", ");
+        let one = match file {
+            Some(want) => match malleus.iter().find(|f| stem(&f.name) == want) {
+                Some(f) => *f,
+                None => bail!("{} has no `{want}.{EXT}`; it has: {}", self.repo, names()),
+            },
+            None => match malleus.as_slice() {
+                [one] => *one,
+                [] => bail!("{} has no .{EXT} file yet", self.repo),
+                _ => bail!("{} has {} files, name one: {}", self.repo, malleus.len(), names()),
+            },
         };
         catalog_file(&one.name)?;
         Ok(one)
@@ -386,6 +455,12 @@ impl Hub {
     }
 
     fn json(&self, url: &str) -> Result<serde_json::Value> {
+        self.json_opt(url)?.with_context(|| format!("GET {url}: not found"))
+    }
+
+    /// The JSON at `url`, or `None` when the channel has nothing there: 404, or 401, which is what the hub answers
+    /// an anonymous client for a repo that does not exist (or is private, which this CLI cannot pull either).
+    fn json_opt(&self, url: &str) -> Result<Option<serde_json::Value>> {
         let mut res = self
             .agent
             .get(url)
@@ -393,6 +468,9 @@ impl Hub {
             .call()
             .with_context(|| format!("GET {url}"))?;
         let status = res.status().as_u16();
+        if status == 404 || status == 401 {
+            return Ok(None);
+        }
         if status != 200 {
             bail!("GET {url}: HTTP {status}");
         }
@@ -402,7 +480,9 @@ impl Hub {
             .limit(8 << 20)
             .read_to_vec()
             .with_context(|| format!("read {url}"))?;
-        serde_json::from_slice(&body).with_context(|| format!("parse {url}"))
+        serde_json::from_slice(&body)
+            .map(Some)
+            .with_context(|| format!("parse {url}"))
     }
 
     /// The channel's catalogue: every model of ours, newest first.
@@ -434,11 +514,20 @@ impl Hub {
 
     /// One model with its files: sizes, and the sha256 the weights must hash to.
     pub fn model(&self, id: &str) -> Result<RemoteModel> {
+        self.model_opt(id)?
+            .with_context(|| format!("{OWNER}/{id} is not on the channel"))
+    }
+
+    /// `model`, or `None` when the channel has no repo of that name. A renamed repo answers with its new name (the
+    /// hub redirects): that is accepted inside our own channel, and only there.
+    fn model_opt(&self, id: &str) -> Result<Option<RemoteModel>> {
         let url = format!("{}/api/models/{OWNER}/{id}?blobs=true", self.base);
-        let m = self.json(&url)?;
+        let Some(m) = self.json_opt(&url)? else {
+            return Ok(None);
+        };
         let repo = m["id"].as_str().context("the model has no id")?.to_string();
         ensure!(
-            repo == format!("{OWNER}/{id}"),
+            accepted_repo(id, &repo),
             "asked for {OWNER}/{id}, the channel answered {repo}"
         );
         let revision = m["sha"].as_str().unwrap_or_default().to_string();
@@ -465,13 +554,25 @@ impl Hub {
                 sha256: f["lfs"]["sha256"].as_str().map(|s| s.to_ascii_lowercase()),
             });
         }
-        Ok(RemoteModel {
+        Ok(Some(RemoteModel {
             repo,
             published: published_date(m["lastModified"].as_str()),
             revision,
             files,
             profile,
-        })
+        }))
+    }
+
+    /// The repo of the channel that holds `<file>.malleus`: a name that is a file and not a repo (one of several
+    /// files of a model, or the name a renamed repo had).
+    fn holding(&self, file: &str) -> Result<Option<(RemoteModel, String)>> {
+        for m in self.models()? {
+            let Some(d) = self.model_opt(m.id())? else { continue };
+            if d.files.iter().any(|f| stem(&f.name) == file) {
+                return Ok(Some((d, file.to_string())));
+            }
+        }
+        Ok(None)
     }
 
     /// One request for a file, from `first` on (`Range`), and the file's bytes after the response's status.
@@ -653,27 +754,31 @@ pub fn list(layout: &Layout, json: bool) -> Result<()> {
         local.push((id, f, size, prov));
     }
     let mut rows: Vec<Listed> = Vec::new();
+    // One row per file of the channel: a repo holds every file of its model.
+    let mut listed: Vec<String> = Vec::new();
     for m in &remote {
-        let id = m.id().to_string();
-        let detail = hub.as_ref().ok().and_then(|h| h.model(&id).ok());
-        let weights = detail
-            .as_ref()
-            .and_then(|d| d.files.iter().find(|f| f.name.ends_with(&format!(".{EXT}"))));
-        let here = local.iter().find(|(lid, _, _, _)| *lid == id);
-        rows.push(Listed {
-            model: id,
-            size: weights.map(|f| f.size),
-            published: detail.as_ref().map(|d| d.published.clone()).unwrap_or_default(),
-            local: here.map(|(_, _, size, prov)| {
-                let how = if prov.is_some() { "managed" } else { "local" };
-                format!("{how} {}", human(*size))
-            }),
-            path: here.map(|(_, p, _, _)| p.display().to_string()),
-        });
+        let Some(detail) = hub.as_ref().ok().and_then(|h| h.model(m.id()).ok()) else {
+            continue;
+        };
+        for f in detail.files.iter().filter(|f| f.name.ends_with(&format!(".{EXT}"))) {
+            let id = stem(&f.name).to_string();
+            let here = local.iter().find(|(lid, _, _, _)| *lid == id);
+            rows.push(Listed {
+                model: detail.pull_name(f),
+                size: Some(f.size),
+                published: detail.published.clone(),
+                local: here.map(|(_, _, size, prov)| {
+                    let how = if prov.is_some() { "managed" } else { "local" };
+                    format!("{how} {}", human(*size))
+                }),
+                path: here.map(|(_, p, _, _)| p.display().to_string()),
+            });
+            listed.push(id);
+        }
     }
     // Files that are here and not on the channel.
     for (id, path, size, prov) in &local {
-        if rows.iter().any(|r| &r.model == id) {
+        if listed.contains(id) {
             continue;
         }
         rows.push(Listed {
@@ -708,7 +813,8 @@ pub fn list(layout: &Layout, json: bool) -> Result<()> {
         );
     }
     println!(
-        "\n{} from the {OWNER} channel, {} in {}",
+        "\n{} files of {} models on the {OWNER} channel, {} in {}",
+        listed.len(),
         remote.len(),
         local.len(),
         layout.dir().display()
@@ -716,16 +822,37 @@ pub fn list(layout: &Layout, json: bool) -> Result<()> {
     Ok(())
 }
 
-/// `malleus pull <id>[@revision]`: fetch a model of the channel into the models directory.
+/// `malleus pull <model>[/<file>][@revision]`: fetch a model file of the channel into the models directory, under
+/// the file's own name.
 pub fn pull(layout: &Layout, said: &str, revision: Option<&str>, force: bool) -> Result<()> {
-    let (id, pinned) = match said.split_once('@') {
-        Some((id, rev)) => (id, Some(rev)),
+    let (name, pinned) = match said.split_once('@') {
+        Some((name, rev)) => (name, Some(rev)),
         None => (said, None),
     };
-    let id = model_id(id)?;
+    let t = target(name)?;
     let revision = pinned.or(revision);
     let hub = Hub::new()?;
-    let model = hub.model(&id)?;
+    let asked = format!("{OWNER}/{}", t.repo);
+    let (model, file) = match hub.model_opt(&t.repo)? {
+        Some(m) => {
+            if m.repo != asked {
+                eprintln!("{asked} is now {}", m.repo);
+            }
+            (m, t.file.clone())
+        }
+        // A bare name that is no repo may be a file of one: a model with several files, or a repo renamed since.
+        None if t.file.is_none() => match hub.holding(&t.repo)? {
+            Some((m, f)) => {
+                eprintln!("{}.{EXT} is in {}", f, m.repo);
+                (m, Some(f))
+            }
+            None => bail!(
+                "{asked} is not on the channel, and no model there has a file `{}.{EXT}`",
+                t.repo
+            ),
+        },
+        None => bail!("{asked} is not on the channel"),
+    };
     let revision = revision.unwrap_or(&model.revision).to_string();
     ensure!(
         revision
@@ -733,12 +860,12 @@ pub fn pull(layout: &Layout, said: &str, revision: Option<&str>, force: bool) ->
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')),
         "`{revision}` is not a revision"
     );
-    let weights = model.weights()?;
+    let weights = model.pick(file.as_deref())?;
     let want = weights
         .sha256
         .as_deref()
         .context("the channel publishes no sha256 for these weights: refusing to download blind")?;
-    let dest = layout.path(&id)?;
+    let dest = layout.path(stem(&weights.name))?;
     layout.create()?;
     // The run profile, at the same revision as the weights: checked before anything is downloaded.
     let profile = if model.profile {
@@ -1132,14 +1259,24 @@ pub fn verify(layout: &Layout, said: Option<&str>, remote: bool) -> Result<()> {
             None => println!("{got} (no sidecar: nothing recorded to compare with)"),
         }
         if remote {
-            let id = file
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default();
+            // The repo and the file the sidecar recorded; a file copied in by hand is looked up by its own name.
+            let (repo, name) = match &prov {
+                Some(p) => (
+                    p.repo.strip_prefix(&format!("{OWNER}/")).unwrap_or(&p.repo).to_string(),
+                    stem(&p.file).to_string(),
+                ),
+                None => {
+                    let id = file
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    (id.clone(), id)
+                }
+            };
             let revision = prov.as_ref().map(|p| p.revision.clone());
-            match Hub::new().and_then(|h| h.model(&id)) {
+            match Hub::new().and_then(|h| h.model(&repo)) {
                 Ok(m) => {
-                    let w = m.weights()?;
+                    let w = m.pick(Some(&name))?;
                     let want = w.sha256.clone().unwrap_or_default();
                     let at = revision.as_deref().unwrap_or(&m.revision);
                     let same = want.eq_ignore_ascii_case(&got);
@@ -1335,7 +1472,10 @@ mod tests {
             ],
             profile: false,
         };
-        assert_eq!(one.weights().unwrap().name, "m.malleus");
+        assert_eq!(one.pick(None).unwrap().name, "m.malleus");
+        assert_eq!(one.pick(Some("m")).unwrap().name, "m.malleus");
+        assert!(one.pick(Some("other")).is_err());
+        assert_eq!(one.pull_name(&one.files[1]), "m");
         let two = RemoteModel {
             files: vec![
                 RemoteFile {
@@ -1351,7 +1491,48 @@ mod tests {
             ],
             ..one
         };
-        assert!(two.weights().is_err(), "two candidates is not a model we can place");
+        let err = two.pick(None).unwrap_err().to_string();
+        assert!(err.contains("name one: m/a, m/b"), "unexpected: {err}");
+        assert_eq!(two.pick(Some("b")).unwrap().name, "b.malleus");
+        let none = RemoteModel {
+            files: Vec::new(),
+            ..two.clone()
+        };
+        assert!(none.pick(None).is_err());
+    }
+
+    #[test]
+    fn a_name_is_a_model_and_maybe_one_of_its_files() {
+        let t = |r: &str, f: Option<&str>| Target {
+            repo: r.into(),
+            file: f.map(Into::into),
+        };
+        assert_eq!(target("hy4-flash").unwrap(), t("hy4-flash", None));
+        assert_eq!(target("duckpage/hy4-flash").unwrap(), t("hy4-flash", None));
+        assert_eq!(
+            target("hy4-flash/hy4-flash-mls423").unwrap(),
+            t("hy4-flash", Some("hy4-flash-mls423"))
+        );
+        assert_eq!(
+            target("duckpage/hy4-flash/hy4-flash-mls423.malleus").unwrap(),
+            t("hy4-flash", Some("hy4-flash-mls423"))
+        );
+        for bad in ["a/b/c", "a/", "/a", "a/..", "../a", "other/x/y", "a/.malleus"] {
+            assert!(target(bad).is_err(), "{bad:?} should be rejected");
+        }
+        assert_eq!(local_id("hy4-flash/hy4-flash-mls423").unwrap(), "hy4-flash-mls423");
+        assert_eq!(local_id("qwen4-35b-a3b-mls4").unwrap(), "qwen4-35b-a3b-mls4");
+        let l = Layout::from_values(None, Some("/m".into()), None, None).unwrap();
+        assert_eq!(l.path("hy4-flash/x").unwrap(), Path::new("/m/x.malleus"));
+    }
+
+    #[test]
+    fn a_renamed_repo_is_followed_inside_the_channel_only() {
+        assert!(accepted_repo("m", "duckpage/m"));
+        assert!(accepted_repo("hy4-flash-mls4", "duckpage/hy4-flash"));
+        assert!(!accepted_repo("m", "someone/m"));
+        assert!(!accepted_repo("m", "duckpage/../x"));
+        assert!(!accepted_repo("m", "duckpage/a/b"));
     }
 
     #[test]

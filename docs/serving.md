@@ -13,13 +13,16 @@ there are several.
 ```sh
 malleus list                            # what the duckpage channel publishes and what is on disk
 malleus pull inkling-2-mini-mls4        # pinned revision, <file>.part, sha256 check, then moved into place
+malleus pull hy4-flash/hy4-flash-mls423 # one file of a model whose repo holds several
 malleus show inkling-2-mini-mls4        # what is this file
 malleus verify --remote                 # is it the one the channel published
 malleus remove inkling-2-mini-mls4      # delete it again
 malleus prune                           # drop the .part files an interrupted pull left behind
 ```
 
-A pulled file carries a sidecar `<file>.json` with the repo, revision, sha256 and date; `list` calls it `managed`,
+A model's repo on the channel holds every file of that model (MLS4, MLS2, banded); a file keeps its own name in the
+models directory. `pull <model>` takes the repo's only file and lists them when there are several; a file's name
+alone also works, and a renamed repo is followed. A pulled file carries a sidecar `<file>.json` with the repo, revision, sha256 and date; `list` calls it `managed`,
 and a file without one is `local`. `remove` only deletes inside the models directory, asks before deleting a file it
 did not pull, and refuses a model a running `serve` or `run` has open (the lock is a `flock`, so it does not work
 across a network mount).

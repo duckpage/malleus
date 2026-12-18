@@ -119,7 +119,8 @@ enum Cmd {
     },
     /// Download a model from the duckpage channel into the models directory
     Pull {
-        /// The model's name (`inkling-2-mini-mls4`), optionally `@revision` to pin one
+        /// The model (`inkling-2-mini-mls4`) or one of its files (`hy4-flash/hy4-flash-mls423`), optionally
+        /// `@revision` to pin one; the file keeps its own name in the models directory
         model: String,
         /// The revision to fetch (a commit id, a tag or a branch); default: the channel's
         #[arg(long)]
