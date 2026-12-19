@@ -48,11 +48,26 @@ impl Default for RenderOptions<'_> {
 /// `return_assistant_tokens_mask` needs. They do not change the rendered text, and minijinja has no such statement,
 /// so they become `if true` blocks: the same whitespace control, and the pairing stays balanced.
 fn without_generation_markers(template: &str) -> String {
-    template
-        .replace("{%- generation -%}", "{%- if true -%}")
-        .replace("{%- endgeneration -%}", "{%- endif -%}")
-        .replace("{% generation %}", "{% if true %}")
-        .replace("{% endgeneration %}", "{% endif %}")
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(start) = rest.find("{%") {
+        let Some(end_rel) = rest[start..].find("%}") else { break };
+        let end = start + end_rel + 2;
+        let tag = &rest[start..end];
+        let body = tag
+            .trim_start_matches('{')
+            .trim_end_matches('}')
+            .trim_matches(['%', '-', ' ']);
+        out.push_str(&rest[..start]);
+        match body {
+            "generation" => out.push_str(&tag.replacen("generation", "if true", 1)),
+            "endgeneration" | "end generation" => out.push_str(&tag.replacen(body, "endif", 1)),
+            _ => out.push_str(tag),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 fn raise_exception(msg: String) -> Result<Value, Error> {
@@ -346,6 +361,16 @@ impl Chat {
         ]
         .iter()
         .all(|t| self.token_id(t).is_some())
+    }
+
+    /// Whether the model writes its turns in recipient-addressed channels (`<|start|>assistant to=…<|message|>`,
+    /// `<|eom|>`, `<|eot|>`; Muse Glimmer). No production model other than a channel family carries all four as
+    /// special tokens, and the message-token check above runs first, so the two formats cannot be confused.
+    pub fn has_channel_tokens(&self) -> bool {
+        !self.has_message_tokens()
+            && ["<|start|>", "<|message|>", "<|eom|>", "<|eot|>"]
+                .iter()
+                .all(|t| self.token_id(t).is_some())
     }
 
     pub fn token_id(&self, s: &str) -> Option<u32> {

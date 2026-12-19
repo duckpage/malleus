@@ -272,6 +272,192 @@ pub enum Delta {
     Content(String),
 }
 
+/// The channel format (Muse Glimmer): an assistant turn is one or more segments, each opened by
+/// `<|start|>assistant to=RECIPIENT<|message|>` and closed by `<|eom|>` (turn continues) or `<|eot|>`
+/// (turn ends). `self` is private reasoning, `user`/`commentary` are text, and any other recipient is
+/// a tool call written as atem XML (`<atem:invoke name=…><atem:parameter …>`). The prompt ends with
+/// `<|start|>assistant`, so the output starts inside the first segment's header.
+pub const CH_START: &str = "<|start|>";
+pub const CH_MSG: &str = "<|message|>";
+pub const CH_EOM: &str = "<|eom|>";
+pub const CH_EOT: &str = "<|eot|>";
+
+const CH_MARKERS: &[&str] = &[CH_START, CH_MSG, CH_EOM, CH_EOT];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChKind {
+    Think,
+    Text,
+    Tool,
+}
+
+fn ch_kind(recipient: &str) -> ChKind {
+    match recipient.trim() {
+        "self" => ChKind::Think,
+        "user" | "commentary" => ChKind::Text,
+        _ => ChKind::Tool,
+    }
+}
+
+/// The recipient a segment header names: `…to=NAME` between `<|start|>assistant` and `<|message|>`.
+fn ch_recipient(header: &str) -> String {
+    let h = header.trim().trim_start_matches(CH_START).trim();
+    let h = h.strip_prefix("assistant").unwrap_or(h).trim();
+    h.strip_prefix("to=")
+        .unwrap_or(h)
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// One segment's atem body as a call. A call the client did not declare is kept as text rather than
+/// dropped, as in the message-token parser.
+fn push_atem(p: &mut Parsed, tools: bool, schemas: &ToolSchemas, body: &str) {
+    if !tools {
+        p.content.push_str(body);
+        return;
+    }
+    let Some(i) = body.find("<atem:invoke name=\"") else {
+        return;
+    };
+    let rest = &body[i + "<atem:invoke name=\"".len()..];
+    let Some((name, rest)) = rest.split_once("\">") else {
+        return;
+    };
+    let end = rest.find("</atem:invoke>").unwrap_or(rest.len());
+    let mut args = serde_json::Map::new();
+    let mut q = &rest[..end];
+    while let Some((_k, krest)) = q.split_once("<atem:parameter name=\"") {
+        let Some((key, vrest)) = krest.split_once("\">") else {
+            break;
+        };
+        let Some((v, next)) = vrest.split_once("</atem:parameter>") else {
+            break;
+        };
+        args.insert(key.to_string(), schemas.value(name, key, v));
+        q = next;
+    }
+    p.tool_calls.push(ToolCall {
+        name: name.to_string(),
+        arguments: Value::Object(args),
+    });
+}
+
+/// The output of a channel family (Muse Glimmer): every segment becomes reasoning, text or a call.
+pub fn parse_channel_output(out: &str, tools: bool, schemas: &ToolSchemas) -> Parsed {
+    let mut p = Parsed::default();
+    for seg in out.split(CH_START) {
+        let Some((header, body)) = seg.split_once(CH_MSG) else {
+            continue;
+        };
+        let body = body.split(CH_EOM).next().unwrap_or(body);
+        let body = body.split(CH_EOT).next().unwrap_or(body);
+        match ch_kind(&ch_recipient(header)) {
+            ChKind::Think => p.reasoning.push_str(body),
+            ChKind::Text => {
+                if !p.content.is_empty() {
+                    p.content.push('\n');
+                }
+                p.content.push_str(body);
+            }
+            ChKind::Tool => push_atem(&mut p, tools, schemas, body.trim()),
+        }
+    }
+    p.reasoning = p.reasoning.trim().to_string();
+    p.content = p.content.trim().to_string();
+    p
+}
+
+/// [`parse_channel_output`], incrementally: segment bodies become deltas as they arrive. A tool
+/// segment's text is not emitted — the calls are read off the whole output when the turn ends.
+pub struct ChannelSplitter {
+    /// The text that arrived is a segment header (`to=…`) until the first `<|message|>` of the
+    /// segment; after an `<|eom|>`/`<|start|>` it is one again.
+    header: bool,
+    kind: ChKind,
+    done: bool,
+    buf: String,
+}
+
+impl Default for ChannelSplitter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ChannelSplitter {
+    pub fn new() -> Self {
+        ChannelSplitter {
+            header: true,
+            kind: ChKind::Think,
+            done: false,
+            buf: String::new(),
+        }
+    }
+
+    fn emit(&self, out: &mut Vec<Delta>, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.kind {
+            ChKind::Think => out.push(Delta::Reasoning(text.to_string())),
+            ChKind::Text => out.push(Delta::Content(text.to_string())),
+            ChKind::Tool => {}
+        }
+    }
+
+    pub fn push(&mut self, s: &str, last: bool) -> Vec<Delta> {
+        self.buf.push_str(s);
+        let mut out = Vec::new();
+        loop {
+            if self.done {
+                self.buf.clear();
+                return out;
+            }
+            if self.header {
+                let Some(i) = self.buf.find(CH_MSG) else {
+                    // Headers are short (`assistant to=NAME`); hold the whole thing until the marker
+                    // completes — draining here would discard the recipient when a header splits.
+                    return out;
+                };
+                let header = self.buf[..i].to_string();
+                self.buf.drain(..i + CH_MSG.len());
+                self.kind = ch_kind(&ch_recipient(&header));
+                self.header = false;
+                continue;
+            }
+            let end = [CH_EOM, CH_EOT, CH_START].iter().filter_map(|m| self.buf.find(m)).min();
+            let Some(i) = end else {
+                let keep = if last { 0 } else { holdback(&self.buf, CH_MARKERS) };
+                let n = self.buf.len() - keep;
+                if n > 0 {
+                    let text = self.buf[..n].to_string();
+                    self.buf.drain(..n);
+                    self.emit(&mut out, &text);
+                }
+                return out;
+            };
+            let which = [CH_EOM, CH_EOT, CH_START]
+                .iter()
+                .find(|m| self.buf[i..].starts_with(**m))
+                .copied()
+                .unwrap();
+            let text = self.buf[..i].to_string();
+            self.buf.drain(..i + which.len());
+            self.emit(&mut out, &text);
+            match which {
+                CH_EOT => {
+                    self.done = true;
+                    self.buf.clear();
+                    return out;
+                }
+                _ => self.header = true,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Parsed {
     pub reasoning: String,
@@ -493,6 +679,59 @@ pub fn openai_tool_calls(calls: &[ToolCall], id_base: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn splits_channel_turn_into_reasoning_text_and_call() {
+        let out = "to=self<|message|>plan it<|eom|><|start|>assistant to=calculator<|message|>\
+                   <atem:function_calls>\n<atem:invoke name=\"add\">\n<atem:parameter name=\"a\">2</atem:parameter>\n\
+                   <atem:parameter name=\"b\">3</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>";
+        let mut p = parse_channel_output(out, true, &ToolSchemas::default());
+        assert_eq!(p.reasoning, "plan it");
+        assert_eq!(p.content, "");
+        assert_eq!(p.tool_calls.len(), 1);
+        assert_eq!(p.tool_calls[0].name, "add");
+        assert_eq!(p.tool_calls[0].arguments, json!({"a": 2, "b": 3}));
+        p = parse_channel_output(out, false, &ToolSchemas::default());
+        assert!(p.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn channel_text_segment_is_content() {
+        let out = "to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>Paris<|eot|>";
+        let p = parse_channel_output(out, false, &ToolSchemas::default());
+        assert_eq!(p.reasoning, "think");
+        assert_eq!(p.content, "Paris");
+    }
+
+    #[test]
+    fn channel_splitter_streams_segments_incrementally() {
+        let mut s = ChannelSplitter::new();
+        let mut reasoning = String::new();
+        let mut content = String::new();
+        let pieces = [
+            "to=self<|mes",
+            "sage|>think a<|eom|><|start|>ass",
+            "istant to=user<|message|>",
+            "Paris<|e",
+            "ot|>",
+        ];
+        for piece in pieces {
+            for d in s.push(piece, false) {
+                match d {
+                    Delta::Reasoning(r) => reasoning.push_str(&r),
+                    Delta::Content(c) => content.push_str(&c),
+                }
+            }
+        }
+        for d in s.push("", true) {
+            match d {
+                Delta::Reasoning(r) => reasoning.push_str(&r),
+                Delta::Content(c) => content.push_str(&c),
+            }
+        }
+        assert_eq!(reasoning, "think a");
+        assert_eq!(content, "Paris");
+    }
 
     #[test]
     fn splits_reasoning_and_tools() {

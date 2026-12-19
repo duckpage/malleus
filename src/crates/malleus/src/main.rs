@@ -598,7 +598,7 @@ fn open_converted(path: &Path) -> Result<Gguf> {
     anyhow::ensure!(
         matches!(
             arch,
-            "qwen35" | "qwen4" | "qwen4exp" | "ling3" | "hy4" | "inkling2" | "deepseek_v41"
+            "qwen35" | "qwen4" | "qwen4exp" | "ling3" | "hy4" | "inkling2" | "deepseek_v41" | "muse_glimmer"
         ),
         "unsupported model family `{arch}`"
     );
@@ -851,7 +851,10 @@ fn load_model(path: &Path) -> Result<Model> {
     let load_vision = |m: &mut Model, src: &dyn malleus_gguf::TensorSource, cfg_json: &str| -> Result<()> {
         // Hy4-flash and Inkling-2 have towers of their own, loaded with their own weights; the DeepSeek-V4.1 host
         // graph has no vision span yet (issue #121).
-        if matches!(m.cfg.family, Family::Hy4 | Family::Inkling2 | Family::Deepseek41) {
+        if matches!(
+            m.cfg.family,
+            Family::Hy4 | Family::Inkling2 | Family::Deepseek41 | Family::Muse
+        ) {
             return Ok(());
         }
         if let Some(vc) = VisionConfig::from_json(cfg_json)?

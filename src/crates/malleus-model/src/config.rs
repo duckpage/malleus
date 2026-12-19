@@ -67,6 +67,18 @@ pub struct Config {
     /// DeepSeek-V4.1 geometry: window + compressed KV, the two-level indexer, hyper-connections, Engram
     /// memories, 384 experts, the DSpark draft stages and the ViT tower. Issue #83.
     pub deepseek: Option<DeepseekConfig>,
+    /// Text-only Muse configuration. The tower is deliberately not loaded by this port.
+    pub muse: Option<MuseConfig>,
+}
+
+#[derive(Clone, Debug)]
+pub struct MuseConfig {
+    pub sliding_window: usize,
+    pub rope_layers: Vec<bool>,
+    pub qk_scale: f32,
+    pub output_multiplier: f32,
+    pub final_logit_softcapping: f32,
+    pub post_norm_eps: f32,
 }
 
 /// DeepSeek-V4.1 (`deepseek_v41`, issue #83): every layer attends over a sliding window of raw KV and, when
@@ -384,6 +396,8 @@ pub enum Family {
     /// Inkling-2 (`inkling2_loop`): attention residuals, short convolutions, a relative-position bias, a 12-layer
     /// loop with cross-pass messages, 128 experts, a vision tower and an MTP head. Issue #62.
     Inkling2,
+    /// Muse Glimmer text decoder: dense, gated attention, separate RoPE and NoPE layers.
+    Muse,
     /// DeepSeek-V4.1 (`deepseek_v41`): window + compressed KV, a two-level indexer, hyper-connections, Engram
     /// memories, 384 experts, DSpark draft stages and a ViT tower. Issue #83.
     Deepseek41,
@@ -398,6 +412,7 @@ impl Family {
             "hy_v4_flash" => Family::Hy4,
             "inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text" => Family::Inkling2,
             "deepseek_v41" => Family::Deepseek41,
+            "muse_glimmer" | "muse_glimmer_text" => Family::Muse,
             _ => return None,
         })
     }
@@ -539,6 +554,9 @@ impl Config {
         if family == Family::Deepseek41 {
             return crate::deepseek::config(&cfg, generation_config);
         }
+        if family == Family::Muse {
+            return crate::muse::config(&cfg, generation_config);
+        }
         let ling = family == Family::Ling3;
         let t = if ling { &cfg } else { &cfg["text_config"] };
         let u = |k: &str| {
@@ -666,6 +684,7 @@ impl Config {
             hy4: None,
             inkling2: None,
             deepseek: None,
+            muse: None,
         };
         c.validate()?;
         Ok(c)
@@ -684,6 +703,21 @@ impl Config {
         }
         if self.family == Family::Deepseek41 {
             return crate::deepseek::validate(self);
+        }
+        if self.family == Family::Muse {
+            let m = self.muse.as_ref().context("Muse config")?;
+            ensure!(self.head_dim == 128, "Muse kernels require head_dim 128");
+            ensure!(
+                self.hidden.is_multiple_of(128) && self.inter.is_multiple_of(128),
+                "MLS4 widths"
+            );
+            ensure!(m.rope_layers.len() == self.n_layers, "Muse rope layer count");
+            ensure!(
+                m.sliding_window > 0 && m.final_logit_softcapping > 0.0,
+                "Muse window and logit cap"
+            );
+            ensure!(self.n_heads.is_multiple_of(self.n_kv), "Muse GQA grouping");
+            return Ok(());
         }
         ensure!(self.conv_k == 4, "reference kernels require conv kernel 4");
         ensure!(

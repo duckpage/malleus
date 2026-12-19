@@ -22,8 +22,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use text::{
-    Delta, Dialect, HY_THINK_END, MessageSplitter, holdback, openai_tool_calls, parse_message_output,
-    parse_message_output_prefilled, parse_output_in,
+    ChannelSplitter, Delta, Dialect, HY_THINK_END, MessageSplitter, holdback, openai_tool_calls, parse_channel_output,
+    parse_message_output, parse_message_output_prefilled, parse_output_in,
 };
 use tokio::sync::broadcast;
 use tokio::sync::mpsc;
@@ -587,6 +587,16 @@ fn openai_messages(msgs: &Value) -> Result<(Value, Vec<Vec<u8>>), ApiError> {
         let (content, imgs) = content_parts(&m["content"], role)?;
         images.extend(imgs);
         let mut o = json!({ "role": role, "content": content });
+        // Muse's template matches a tool message to its assistant call by `tool_call_id` and names the
+        // tool from the matching call (falling back to `name`); other templates read neither.
+        if role == "tool" {
+            if let Some(id) = m["tool_call_id"].as_str().filter(|i| !i.is_empty()) {
+                o["tool_call_id"] = json!(id);
+            }
+            if let Some(n) = m["name"].as_str().filter(|n| !n.is_empty()) {
+                o["name"] = json!(n);
+            }
+        }
         if let Some(r) = m["reasoning_content"].as_str() {
             o["reasoning_content"] = json!(r);
         }
@@ -599,7 +609,13 @@ fn openai_messages(msgs: &Value) -> Result<(Value, Vec<Vec<u8>>), ApiError> {
                         Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
                         v => v.clone(),
                     };
-                    json!({ "function": { "name": c["function"]["name"], "arguments": args } })
+                    // Muse's template matches a tool message to its call by `tool_call_id` == the
+                    // call's `id`; other templates read only `function.*`, so the field is inert there.
+                    let mut call = json!({ "function": { "name": c["function"]["name"], "arguments": args } });
+                    if let Some(id) = c["id"].as_str().filter(|i| !i.is_empty()) {
+                        call["id"] = json!(id);
+                    }
+                    call
                 })
                 .collect();
             o["tool_calls"] = json!(calls);
@@ -705,6 +721,8 @@ struct Prepared {
     /// The output is written in message tokens (`<|content_thinking|>`, `<|content_text|>`,
     /// `<|content_invoke_tool_json|>`, Inkling-2) instead of the `thinking` block and the XML tool calls.
     msg: bool,
+    /// The output is written in recipient-addressed channels (`<|start|>assistant to=…<|message|>`, Muse Glimmer).
+    channel: bool,
     /// The tags of the XML turn: Qwen's, or Hy4's `:opensource` ones (#354).
     dialect: Dialect,
     /// The prompt ends inside a text segment: the request asked thinking off and the template only offers a level, so
@@ -929,6 +947,7 @@ fn prepare(
         tools: tools.is_some(),
         schemas: text::ToolSchemas::from_tools(tools_conv.as_ref()),
         msg: chat.has_message_tokens(),
+        channel: chat.has_channel_tokens(),
         dialect: dialect(chat),
         no_think_prefill: !suffix.is_empty(),
         tail,
@@ -1306,15 +1325,19 @@ struct Splitter {
     buf: String,
 }
 
-/// One of the two turn formats: the Qwen XML above, or the message tokens of a family that writes them.
+/// One of the three turn formats: the Qwen XML, the message tokens of a family that writes them, or
+/// the recipient-addressed channels of the Muse family.
 enum StreamSplitter {
     Qwen(Splitter),
     Message(MessageSplitter),
+    Channel(ChannelSplitter),
 }
 
 impl StreamSplitter {
     fn for_turn(p: &Prepared) -> Self {
-        if p.msg {
+        if p.channel {
+            StreamSplitter::Channel(ChannelSplitter::new())
+        } else if p.msg {
             StreamSplitter::Message(if p.no_think_prefill {
                 MessageSplitter::prefilled_text()
             } else {
@@ -1329,6 +1352,7 @@ impl StreamSplitter {
         match self {
             StreamSplitter::Qwen(q) => q.push(s, last),
             StreamSplitter::Message(m) => m.push(s, last),
+            StreamSplitter::Channel(c) => c.push(s, last),
         }
     }
 }
@@ -1408,7 +1432,9 @@ impl Splitter {
 
 /// The turn split in the format the model writes it (see `Prepared::msg`).
 fn parse_turn(p: &Prepared, text: &str) -> text::Parsed {
-    if p.msg {
+    if p.channel {
+        parse_channel_output(text, p.tools, &p.schemas)
+    } else if p.msg {
         if p.no_think_prefill {
             parse_message_output_prefilled(text, p.tools)
         } else {
@@ -1590,6 +1616,7 @@ async fn completions(State(st): State<Shared>, h: HeaderMap, Json(body): Json<Va
         // A raw completion returns the model's text as it is: no turn to split, and nothing appended after the
         // prompt itself.
         msg: false,
+        channel: false,
         dialect: Dialect::Qwen,
         no_think_prefill: false,
         tail: 0,
