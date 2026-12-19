@@ -753,7 +753,11 @@ impl Model {
             kv: vec![],
             conv: vec![],
             rec: vec![],
-            attn_part: f32s((ATTN_WMMA_MIN - 1) * c.n_heads * kv_ctx(max_ctx).div_ceil(ATTN_SPLIT) * (c.head_dim + 2))?,
+            attn_part: if c.muse.is_some() {
+                f32s(1)?
+            } else {
+                f32s((ATTN_WMMA_MIN - 1) * c.n_heads * kv_ctx(max_ctx).div_ceil(ATTN_SPLIT) * (c.head_dim + 2))?
+            },
             mla_part: match &c.mla {
                 Some(m) => Some(f32s(
                     GEMV_MAX_T * c.n_heads * kv_ctx(max_ctx).div_ceil(ATTN_SPLIT) * (m.kv_lora + 2),
@@ -831,7 +835,10 @@ impl Model {
         } else {
             kv_bytes
         };
-        let (conv_b, rec_b) = (c.lin_qkv_dim() * (c.conv_k - 1) * 4, c.lin_nv * c.lin_dk * c.lin_dv * 4);
+        let (conv_b, rec_b) = (
+            c.lin_qkv_dim() * c.conv_k.saturating_sub(1) * 4,
+            c.lin_nv * c.lin_dk * c.lin_dv * 4,
+        );
         // MLA stores the latent and the rotated dims apart: 512 + 64 fp16 per token instead of the 20 KiB per
         // layer and token the HF code would spend on K and V (docs/model-ling3-flash.md, § MLA).
         let mla_kv = c.mla.map(|m| kv_ctx(max_ctx) * m.kv_lora * 2).unwrap_or(0);
@@ -2186,6 +2193,7 @@ impl Model {
     pub fn can_batch(&self) -> bool {
         let c = &self.cfg;
         c.moe.is_none()
+            && c.muse.is_none()
             && c.hc.is_none()
             && c.ple.is_none()
             && c.indexer.is_none()
@@ -2798,6 +2806,12 @@ impl Model {
                     true,
                 )?;
             }
+            _ if c.muse.is_some() => {
+                self.muse_embedding_norm(&sc, t)?;
+                for (li, layer) in self.layers.iter().enumerate() {
+                    self.muse_layer(layer, &sc, t, st, &sess.kv, li, ls.max_ctx)?;
+                }
+            }
             _ => self.run_layers(&self.layers, &ls, &sc, t, st, 0)?,
         }
         let first = t - n_logits;
@@ -2828,6 +2842,9 @@ impl Model {
             n_logits,
             false,
         )?;
+        if c.muse.is_some() {
+            self.muse_logits(&sc, &logits, n_logits)?;
+        }
         if self.mtp.is_some() {
             self.mtp_after_forward(sess, &mut sc, tokens, &pos, verify, st)?;
         }

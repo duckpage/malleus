@@ -80,6 +80,8 @@ pub(crate) struct Layer {
     /// Pre-norms (absent with hyper-connections, whose mix normalizes the streams).
     pub(crate) in_norm: Option<DeviceBuffer>,
     pub(crate) post_norm: Option<DeviceBuffer>,
+    /// Muse's normalized attention/FFN residuals and separate attention gate.
+    pub(crate) muse: Option<MuseLayer>,
     /// Hyper-connections around the mixer and the FFN.
     pub(crate) hc: Option<[Hc; 2]>,
     pub(crate) ple: Option<Ple>,
@@ -87,6 +89,12 @@ pub(crate) struct Layer {
     pub(crate) ffn: Ffn,
     /// Prefill int8 weights of the projections reading the layer input (q|k|v or qkv|z), fused into one GEMM.
     pub(crate) fin: Option<Fused>,
+}
+
+pub(crate) struct MuseLayer {
+    pub(crate) gate: Linear,
+    pub(crate) post_attn: DeviceBuffer,
+    pub(crate) post_ffn: DeviceBuffer,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -406,12 +414,25 @@ pub(crate) fn load_layer(
                 None => None,
             };
             Mixer::Attn {
-                q: up.linear(src, &l("self_attn.q_proj"), qd * 2, c.hidden)?,
+                q: up.linear(
+                    src,
+                    &l("self_attn.q_proj"),
+                    if c.muse.is_some() { qd } else { qd * 2 },
+                    c.hidden,
+                )?,
                 k: up.linear(src, &l("self_attn.k_proj"), kvd, c.hidden)?,
                 v: up.linear(src, &l("self_attn.v_proj"), kvd, c.hidden)?,
                 o: up.linear(src, &l("self_attn.o_proj"), c.hidden, qd)?,
-                q_norm: up.tensor(src, &l("self_attn.q_norm.weight"), &[c.head_dim])?,
-                k_norm: up.tensor(src, &l("self_attn.k_norm.weight"), &[c.head_dim])?,
+                q_norm: if c.muse.is_some() {
+                    DeviceBuffer::from_slice(&vec![half::bf16::from_f32(0.0); c.head_dim])?
+                } else {
+                    up.tensor(src, &l("self_attn.q_norm.weight"), &[c.head_dim])?
+                },
+                k_norm: if c.muse.is_some() {
+                    DeviceBuffer::from_slice(&vec![half::bf16::from_f32(0.0); c.head_dim])?
+                } else {
+                    up.tensor(src, &l("self_attn.k_norm.weight"), &[c.head_dim])?
+                },
                 indexer,
                 dec: None,
             }
@@ -545,8 +566,31 @@ pub(crate) fn load_layer(
     } else {
         (
             Some(up.norm(src, &l("input_layernorm.weight"), c.hidden, c.norm_one_plus_w)?),
-            Some(up.norm(src, &l("post_attention_layernorm.weight"), c.hidden, c.norm_one_plus_w)?),
+            Some(up.norm(
+                src,
+                &l(if c.muse.is_some() {
+                    "pre_feedforward_layernorm.weight"
+                } else {
+                    "post_attention_layernorm.weight"
+                }),
+                c.hidden,
+                c.norm_one_plus_w,
+            )?),
         )
+    };
+    let muse = if c.muse.is_some() {
+        Some(MuseLayer {
+            gate: up.linear(src, &l("self_attn.gate_proj"), c.n_heads * c.head_dim, c.hidden)?,
+            post_attn: up.norm(src, &l("post_attention_layernorm.weight"), c.hidden, c.norm_one_plus_w)?,
+            post_ffn: up.norm(
+                src,
+                &l("post_feedforward_layernorm.weight"),
+                c.hidden,
+                c.norm_one_plus_w,
+            )?,
+        })
+    } else {
+        None
     };
     let hc = match &c.hc {
         Some(_) => Some([
@@ -572,6 +616,7 @@ pub(crate) fn load_layer(
     Ok(Layer {
         in_norm,
         post_norm,
+        muse,
         hc,
         ple,
         mixer,

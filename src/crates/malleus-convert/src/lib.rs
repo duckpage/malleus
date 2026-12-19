@@ -187,6 +187,8 @@ pub enum Family {
     /// a compressed indexer and a vision tower. Its precision map comes from the released 2.00 bpw build, and its
     /// weights are fp8 blocks and packed fp4, so the converter reads them with its own dequantizers. Issue #83.
     Deepseek41,
+    /// Muse Glimmer dense text decoder; vision weights are excluded from the initial port.
+    Muse,
 }
 
 impl Family {
@@ -199,6 +201,7 @@ impl Family {
             "hy_v4_flash" => Family::Hy4,
             "inkling2" | "inkling2_loop" | "inkling2_text" | "inkling2_loop_text" => Family::Inkling2,
             "deepseek_v41" => Family::Deepseek41,
+            "muse_glimmer" | "muse_glimmer_text" => Family::Muse,
             t => bail!("unsupported model_type `{t}`"),
         })
     }
@@ -227,6 +230,7 @@ impl Family {
             Family::Hy4 => "hy4",
             Family::Inkling2 => "inkling2",
             Family::Deepseek41 => "deepseek_v41",
+            Family::Muse => "muse_glimmer",
         }
     }
 
@@ -246,6 +250,7 @@ impl Family {
             Family::Inkling2 => false,
             // DeepSeek-V4.1 already carries a 2.00 bpw map chosen per tensor; a second copy would not fit.
             Family::Deepseek41 => false,
+            Family::Muse => false,
         }
     }
 
@@ -276,7 +281,7 @@ impl Family {
             Family::Hy4 => HY4_MLS4_SUFFIXES,
             Family::Inkling2 => INKLING2_MLS4_SUFFIXES,
             // DeepSeek-V4.1 does not come through `classify`: its precision map is read from the released build.
-            Family::Deepseek41 => &[],
+            Family::Deepseek41 | Family::Muse => QWEN_MLS4_SUFFIXES,
         };
         // The Engram key projections are one 2-D linear per hyper-connection channel (`key_projs.N.weight`), so a
         // suffix does not name them.
@@ -341,9 +346,13 @@ impl Family {
                 let last = u("num_hidden_layers") + u("num_nextn_predict_layers");
                 last.checked_sub(1 + MLS3_SKIP_LAST_LAYERS).map(|to| (from, to))
             }
-            Family::Qwen35 | Family::Qwen4 | Family::Dflash | Family::Hy4 | Family::Inkling2 | Family::Deepseek41 => {
-                None
-            }
+            Family::Qwen35
+            | Family::Qwen4
+            | Family::Dflash
+            | Family::Hy4
+            | Family::Inkling2
+            | Family::Deepseek41
+            | Family::Muse => None,
         }
     }
 
@@ -359,9 +368,13 @@ impl Family {
                 };
                 t["num_hidden_layers"].as_u64().map(|n| (0, n as usize - 1))
             }
-            Family::Qwen35 | Family::Ling3 | Family::Dflash | Family::Hy4 | Family::Inkling2 | Family::Deepseek41 => {
-                None
-            }
+            Family::Qwen35
+            | Family::Ling3
+            | Family::Dflash
+            | Family::Hy4
+            | Family::Inkling2
+            | Family::Deepseek41
+            | Family::Muse => None,
         }
     }
 }
@@ -1113,6 +1126,14 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
     let config = read("config.json")?;
     let cfg: serde_json::Value = serde_json::from_str(&config)?;
     let fam = Family::from_config(&cfg)?;
+    if fam == Family::Muse {
+        let before = names.len();
+        names.retain(|name| name.starts_with("model.language_model.") || name == "lm_head.weight");
+        log(&format!(
+            "Muse Glimmer: converting the text decoder only; excluding {} vision tensors",
+            before - names.len()
+        ));
+    }
     // DeepSeek-V4.1 has its own converter: its precision map comes from the released 2.00 bpw build and its
     // weights are blocked fp8 and packed fp4, neither of which the generic planner knows.
     if fam == Family::Deepseek41 {
@@ -1144,7 +1165,7 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
         // Inkling-2 already stores its routed experts fused, one 3-D tensor per projection and layer.
         Family::Inkling2 => None,
         // DeepSeek-V4.1 returns above, before the generic planner runs.
-        Family::Deepseek41 => None,
+        Family::Deepseek41 | Family::Muse => None,
         Family::Qwen35 | Family::Qwen4 => {
             let t = if cfg["text_config"].is_object() {
                 &cfg["text_config"]

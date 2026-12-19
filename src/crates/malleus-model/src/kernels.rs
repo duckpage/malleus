@@ -240,6 +240,17 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "swiglu_clamp",
         ],
     ),
+    (
+        "muse",
+        &[
+            "muse_embed_norm",
+            "muse_attn_prep",
+            "muse_attn",
+            "muse_attn_gate",
+            "muse_rmsnorm",
+            "muse_logit_softcap",
+        ],
+    ),
     ("mls1", &["gemv_mls1", "gemm_mls1"]),
     ("mls2", &["gemv_mls2", "gemm_mls2", "moe_gate_up2", "moe_down2"]),
     (
