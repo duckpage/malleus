@@ -67,6 +67,9 @@ extern "C" __global__ void __launch_bounds__(128) hadamard128_hp(_Float16* out, 
 
 #define BN 128
 #define BK 64
+#ifndef WMMA_GT
+#define WMMA_GT 4
+#endif
 #define LDS_STRIDE 72
 
 union H16 {
@@ -85,7 +88,12 @@ __device__ __forceinline__ void gemm_wmma_impl(float* out, const _Float16* xh, c
     __shared__ __attribute__((aligned(16))) _Float16 xs[BM][LDS_STRIDE];
     __shared__ __attribute__((aligned(16))) _Float16 ws[BN][LDS_STRIDE];
     const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32;
-    const int t0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    // Blocks in groups of WMMA_GT token tiles: the blocks resident together share both their weight tiles and their
+    // token tiles in L2, so the weights stream from memory T / (BM * WMMA_GT) times instead of T / BM (#371).
+    const int id = blockIdx.y * gridDim.x + blockIdx.x, per = WMMA_GT * gridDim.x, first = id / per * WMMA_GT;
+    const int gsz = min(WMMA_GT, (int)gridDim.y - first);
+    const int bt = first + id % per % gsz, bn = id % per / gsz;
+    const int t0 = bt * BM, n0 = bn * BN;
     const int wt = (wave / WAVES_N) * WT, wn = (wave % WAVES_N) * WN;
     float8 acc[FA][FB];
 #pragma unroll

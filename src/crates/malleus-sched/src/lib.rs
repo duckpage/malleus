@@ -534,7 +534,15 @@ pub fn draft_tokens(
     hist: Option<(&[u32], &[Vec<u32>])>,
 ) -> Result<Vec<u32>> {
     if model.has_block_draft() {
-        return model.block_draft(sess, *pend.last().context("no pending token")?, max);
+        let ds = model.block_draft(sess, *pend.last().context("no pending token")?, max)?;
+        // NemoChonk's MTP block: a longer lookup continuation that starts with its first draft replaces it (#371)
+        if let (true, Some((h, sources)), Some(&d)) = (model.block_draft_takes_lookup(), hist, ds.first()) {
+            let lk = lookup_drafts(h, sources, env_or("MALLEUS_LOOKUP_NGRAM", LOOKUP_NGRAM), max);
+            if lk.len() > ds.len() && lk[0] == d {
+                return Ok(lk);
+            }
+        }
+        return Ok(ds);
     }
     let (d, mut p) = model.mtp_draft(sess, pend)?;
     if let Some((h, sources)) = hist {
@@ -959,6 +967,15 @@ impl Active {
         const ROUNDS_BEFORE_JUDGING: usize = 3;
         const MIN_TAKEN: f64 = 0.55;
         self.spec_rounds < ROUNDS_BEFORE_JUDGING || self.spec_taken as f64 / self.spec_rounds.max(1) as f64 >= MIN_TAKEN
+    }
+
+    /// Counts a verify round for the governor. A round without drafts (a block-draft head that held back) proposed
+    /// nothing, so it neither earns nor loses: counting it as a miss switched NemoChonk's MTP off mid-request (#371).
+    fn count_round(&mut self, drafts: usize, taken: usize) {
+        if drafts > 0 {
+            self.spec_rounds += 1;
+            self.spec_taken += taken;
+        }
     }
 
     /// Emits one token with its log-probability data (None when logprobs were not asked); false when generation
@@ -1687,8 +1704,7 @@ impl Worker {
             }
             let y = a[acc];
             model.rollback(sess, nd - acc)?;
-            act.spec_rounds += 1;
-            act.spec_taken += acc;
+            act.count_round(nd, acc);
             cached.push(tok);
             cached.extend_from_slice(&ds[..acc]);
             cached.push(y);
@@ -1728,8 +1744,7 @@ impl Worker {
             acc += 1;
         }
         model.rollback(sess, nd - acc)?;
-        act.spec_rounds += 1;
-        act.spec_taken += acc;
+        act.count_round(nd, acc);
         cached.extend_from_slice(&ds[..acc]);
         // One event per accepted draft, from the verify row that produced each of them: row `i` of the verify
         // predicts `toks[i + 1]`, so draft `i` carries the log-probabilities of slice `i`.

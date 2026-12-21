@@ -337,12 +337,13 @@ pub(crate) fn has_draft(model: &Model) -> bool {
     model.nemochonk.as_ref().is_some_and(|w| w.mtp.is_some()) && std::env::var("MALLEUS_NC_MTP").is_ok_and(|v| v == "1")
 }
 
-/// Chained drafts per block: the head was trained to depth 3 (`MALLEUS_NC_MTP_DEPTH`).
+/// Chained drafts per block (`MALLEUS_NC_MTP_DEPTH`): the head was trained to depth 3, but a third draft is rarely
+/// taken and widens a verify that reads more experts per row; 2 served fastest on gfx1151 (#371).
 fn mtp_depth() -> usize {
     std::env::var("MALLEUS_NC_MTP_DEPTH")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(3)
+        .unwrap_or(2)
 }
 
 fn conn(src: &dyn TensorSource, up: &mut Uploader, prefix: &str, writes: bool) -> Result<Conn> {
@@ -586,7 +587,7 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
         let state = g.gdp_heads * g.gdp_dv * g.gdp_dk;
         s.nemochonk = Some(Box::new(Spec {
             kv: kv_cache(max_ctx, g.mqa_dim)?,
-            ikb: f32s(max_ctx * g.index_dim)?,
+            ikb: DeviceBuffer::alloc(max_ctx * g.index_dim * 2)?,
             len: 0,
             h: f32s(SPEC_ROWS * g.hidden)?,
             pend: 0,
@@ -607,7 +608,8 @@ pub(crate) fn new_session(model: &Model, max_ctx: usize) -> Result<Session> {
             s.rec.push(DeviceBuffer::zeroed(g.gdp_heads * g.gdp_dv * g.gdp_dk * 4)?);
         } else {
             s.kv.push(kv_cache(max_ctx, g.mqa_dim)?);
-            s.idx_kb.push(f32s(max_ctx * g.index_dim)?);
+            // the indexer keys are fp16 (#371)
+            s.idx_kb.push(DeviceBuffer::alloc(max_ctx * g.index_dim * 2)?);
         }
     }
     Ok(s)
@@ -628,9 +630,25 @@ pub(crate) fn session_bytes(cfg: &Config, ctx: usize) -> u64 {
     let gdp = cfg.kind.len() as u64 - mqa;
     let per_gdp = (cfg.lin_nk * cfg.lin_dk * 4 + cfg.lin_nv * cfg.lin_dv * 3) as u64 * 3 * 4
         + (cfg.lin_nv * cfg.lin_dv * cfg.lin_dk * 4) as u64;
-    // K and V, and the indexer's key of 128; the MTP layer's cache is one more, and its verify snapshots are fixed
+    // K and V, and the indexer's fp16 key of 128; the MTP layer's cache is one more, and its verify snapshots are fixed
     let spec = (SPEC_ROWS as u64) * gdp * ((cfg.lin_nv * cfg.lin_dv * cfg.lin_dk) as u64 * 4 + per_gdp);
-    (mqa + 1) * (2 * cfg.head_dim * 2 + 128 * 4) as u64 * (ctx as u64 + 32) + gdp * per_gdp + spec
+    (mqa + 1) * (2 * cfg.head_dim * 2 + 128 * 2) as u64 * (ctx as u64 + 32) + gdp * per_gdp + spec
+}
+
+/// Up to this many rows (a decode step, a speculative verify) the sparse attention splits each query's keys over
+/// blocks of GATHER_SPLIT_KEYS: one query alone would otherwise run on one block of one CU (#371). The serial step
+/// and the verify rows take the same path, so `spec-exact` stays bit-identical.
+const GATHER_SPLIT_ROWS: usize = 16;
+/// Rows a top-k spreads over many blocks (a step or a verify), from this many keys, and the per-row workspace of
+/// `nc_ix_topk_hist` (NC_TKW in the kernel).
+const TOPK_SPLIT_ROWS: usize = 16;
+const TOPK_SPLIT_KEYS: usize = 16384;
+const TOPK_WS_WORDS: usize = 256 + 4 + 2 * 256;
+const GATHER_SPLIT_KEYS: usize = 64;
+
+/// How many splits a query's key list needs: it holds at most `index_topk` keys.
+fn gather_splits(g: &Geometry) -> usize {
+    g.index_topk.div_ceil(GATHER_SPLIT_KEYS)
 }
 
 /// The buffers of a forward of up to `cap` rows.
@@ -659,7 +677,10 @@ struct Step {
     ix_wts: DeviceBuffer,
     // the keys each query reads, and the list 0, 1, ... of the queries that read every earlier key
     ix_cnt: DeviceBuffer,
+    ix_tk: DeviceBuffer,
     ix_all: DeviceBuffer,
+    // the sparse attention's per-split partials, for a forward of at most GATHER_SPLIT_ROWS rows
+    attn_part: DeviceBuffer,
     s: DeviceBuffer,
     x: DeviceBuffer,
     sc: DeviceBuffer,
@@ -706,11 +727,14 @@ impl Step {
             ix_sel: DeviceBuffer::alloc(t * g.index_topk * 4)?,
             ix_wts: f32s(t * g.index_heads)?,
             ix_cnt: DeviceBuffer::alloc(t * 4)?,
+            // the passes leave it zeroed for the next call; it starts so
+            ix_tk: DeviceBuffer::zeroed(t.min(TOPK_SPLIT_ROWS) * TOPK_WS_WORDS * 4)?,
             ix_all: {
                 let mut b = DeviceBuffer::alloc(g.index_topk * 4)?;
                 b.upload(&(0..g.index_topk as i32).collect::<Vec<_>>())?;
                 b
             },
+            attn_part: f32s(t.min(GATHER_SPLIT_ROWS) * g.mqa_heads * gather_splits(g) * (g.mqa_dim + 2))?,
             s: f32s(t * 3 * g.hidden)?,
             x: f32s(t * g.hidden)?,
             sc: f32s(t * g.hidden)?,
@@ -864,8 +888,10 @@ pub(crate) fn forward(
                 let mut off = 0;
                 for (lin, (cw, wd)) in [wq, wk, wv].into_iter().zip(conv.iter().zip(widths)) {
                     gemm(&sp.b, &sp.x, lin)?;
+                    // a prefill splits its rows into chunks of 64; a verify keeps one chunk for its snapshots
+                    let chunks = if verify { 1 } else { (t / 64).max(1) };
                     k.get("nc_conv_silu").launch(
-                        (wd.div_ceil(256) as u32, 1, 1),
+                        (wd.div_ceil(256) as u32, chunks as u32, 1),
                         (256, 1, 1),
                         0,
                         st,
@@ -888,9 +914,12 @@ pub(crate) fn forward(
                 gemm(&sp.c, &sp.x, gate)?;
                 gemm(&sp.d, &sp.x, decay)?;
                 gemm(&sp.e, &sp.x, beta)?;
-                k.get("nc_gdp").launch(
+                // four lanes a state row and the norms off the token chain, where the geometry allows (#371)
+                let gdp4 =
+                    nh <= 3 && dv == 64 && g.gdp_dk == 128 && std::env::var("NC_GDP4").map_or(true, |v| v != "0");
+                k.get(if gdp4 { "nc_gdp4" } else { "nc_gdp" }).launch(
                     (h as u32, 1, 1),
-                    (dv as u32, 1, 1),
+                    (if gdp4 { 256 } else { dv as u32 }, 1, 1),
                     0,
                     st,
                     &[
@@ -1116,13 +1145,81 @@ fn mqa(
                 ],
             )?;
         }
-        k.get("nc_ix_topk").launch(
-            (t as u32, 1, 1),
-            (1024, 1, 1),
-            0,
-            st,
-            &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
-        )?;
+        if t <= TOPK_SPLIT_ROWS && n >= TOPK_SPLIT_KEYS && std::env::var("NC_IXTK").map_or(true, |v| v != "0") {
+            // a step or a verify: the select over many blocks a row, not one CU a row (#371)
+            let nb = n.div_ceil(2048).min(256);
+            let span = n.div_ceil(nb);
+            let grid = (nb as u32, t as u32, 1);
+            let topk = g.index_topk;
+            for shift in [24i32, 16, 8, 0] {
+                k.get("nc_ix_topk_hist").launch(
+                    grid,
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        (&sp.ix_tk).into(),
+                        scores.into(),
+                        pos0.into(),
+                        n.into(),
+                        topk.into(),
+                        shift.into(),
+                        span.into(),
+                    ],
+                )?;
+            }
+            k.get("nc_ix_topk_count").launch(
+                grid,
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    (&sp.ix_tk).into(),
+                    scores.into(),
+                    pos0.into(),
+                    n.into(),
+                    topk.into(),
+                    span.into(),
+                ],
+            )?;
+            k.get("nc_ix_topk_write").launch(
+                grid,
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    sel.into(),
+                    (&sp.ix_tk).into(),
+                    scores.into(),
+                    pos0.into(),
+                    n.into(),
+                    topk.into(),
+                    span.into(),
+                ],
+            )?;
+            if std::env::var_os("NC_IXTK_CHECK").is_some() {
+                // debug: the one-block select on the same scores must give the same list
+                let reference = DeviceBuffer::alloc(t * topk * 4)?;
+                k.get("nc_ix_topk").launch(
+                    (t as u32, 1, 1),
+                    (1024, 1, 1),
+                    0,
+                    st,
+                    &[(&reference).into(), scores.into(), pos0.into(), n.into(), topk.into()],
+                )?;
+                st.synchronize()?;
+                let (a, b) = (sel.download::<i32>(t * topk)?, reference.download::<i32>(t * topk)?);
+                ensure!(a == b, "nc_ix_topk_*: selection differs from nc_ix_topk at {n} keys");
+            }
+        } else {
+            k.get("nc_ix_topk").launch(
+                (t as u32, 1, 1),
+                (1024, 1, 1),
+                0,
+                st,
+                &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
+            )?;
+        }
         Some(sel)
     } else {
         None
@@ -1146,28 +1243,65 @@ fn mqa(
     )?;
     // all 16 query heads of a row share its one K/V head: they are the rows of the WMMA tiles (#359)
     let (list, stride) = sel.map_or((&sp.ix_all, 0), |s| (s, g.index_topk));
-    k.get("attention_gather_q1").launch(
-        (t as u32, 1, 1),
-        (128, 1, 1),
-        0,
-        st,
-        &[
-            (&sp.d).into(),
-            (&sp.a).into(),
-            kc.into(),
-            vc.into(),
-            list.into(),
-            (&sp.ix_cnt).into(),
-            t.into(),
-            pos0.into(),
-            (max_ctx.div_ceil(32) * 32).into(),
-            nq.into(),
-            1usize.into(),
-            stride.into(),
-            1usize.into(),
-            (d as f32).powf(-0.5).into(),
-        ],
-    )?;
+    let ctx_pad = max_ctx.div_ceil(32) * 32;
+    let scale = (d as f32).powf(-0.5);
+    if t <= GATHER_SPLIT_ROWS {
+        let ns = gather_splits(g);
+        k.get("attention_gather_q1s").launch(
+            (t as u32, 1, ns as u32),
+            (128, 1, 1),
+            0,
+            st,
+            &[
+                (&sp.attn_part).into(),
+                (&sp.a).into(),
+                kc.into(),
+                vc.into(),
+                list.into(),
+                (&sp.ix_cnt).into(),
+                t.into(),
+                pos0.into(),
+                ctx_pad.into(),
+                nq.into(),
+                1usize.into(),
+                stride.into(),
+                1usize.into(),
+                scale.into(),
+                GATHER_SPLIT_KEYS.into(),
+                ns.into(),
+            ],
+        )?;
+        k.get("attention_combine").launch(
+            ((t * nq) as u32, 1, 1),
+            (d as u32, 1, 1),
+            0,
+            st,
+            &[(&sp.d).into(), (&sp.attn_part).into(), ns.into()],
+        )?;
+    } else {
+        k.get("attention_gather_q1").launch(
+            (t as u32, 1, 1),
+            (128, 1, 1),
+            0,
+            st,
+            &[
+                (&sp.d).into(),
+                (&sp.a).into(),
+                kc.into(),
+                vc.into(),
+                list.into(),
+                (&sp.ix_cnt).into(),
+                t.into(),
+                pos0.into(),
+                ctx_pad.into(),
+                nq.into(),
+                1usize.into(),
+                stride.into(),
+                1usize.into(),
+                scale.into(),
+            ],
+        )?;
+    }
     gemm(model, sp, &sp.u, &sp.d, &a.wo, t)?;
     Ok(())
 }
@@ -1339,16 +1473,15 @@ fn mtp_rows(
             ],
         ));
     }
-    let [_, lg, xr, xh, xsc] = &head.as_ref().context("nemochonk head")?.1;
-    model.gemm(st, xr, xh, xsc, lg, Act::X(&spec.out), &model.lm_head, 1, false)?;
+    let [top, lg, xr, xh, xsc] = &head.as_ref().context("nemochonk head")?.1;
+    // the argmax on the device, one word back, on the drafts' own head when there is one
+    let lm = model.draft_head.as_ref().unwrap_or(&model.lm_head);
+    model.gemm(st, xr, xh, xsc, lg, Act::X(&spec.out), lm, 1, false)?;
+    kk.get("logits_top1")
+        .launch((1, 1, 1), (1024, 1, 1), 0, st, &[top.into(), lg.into(), lm.n.into()])?;
     st.synchronize()?;
-    let row: Vec<f32> = lg.download(g.vocab)?;
-    let best = row
-        .iter()
-        .enumerate()
-        .max_by(|a, b| a.1.total_cmp(b.1))
-        .map_or(0, |(i, _)| i);
-    Ok(Some(best as u32))
+    let t: Vec<f32> = top.download(1)?;
+    Ok(Some(t[0].to_bits()))
 }
 
 /// Up to `n` greedy drafts after `bonus`, the token the target just produced: the pending rows go through the head
@@ -1631,14 +1764,13 @@ fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Res
     };
     let (hidden, hh, y) = (&sp.hidden, &sp.hh, &sp.yout);
     gemm(hidden, xg, xgs, &m.w1, eh, l)?;
+    // the second projection reads the hidden rows in fp16: int8 per 128-group cannot carry the squared ReLU
     model.ew(
         st,
-        "nc_relu2",
+        "nc_relu2_half",
         p * eh,
-        &[hidden.into(), g.clamp.into(), (p * eh).into()],
+        &[hh.into(), hidden.into(), g.clamp.into(), (p * eh).into()],
     )?;
-    // the second projection reads the hidden rows in fp16: int8 per 128-group cannot carry the squared ReLU
-    model.ew(st, "nc_to_half", p * eh, &[hh.into(), hidden.into(), (p * eh).into()])?;
     for (name, tl, cnt, nt) in [
         ("moe_mx4h", tiles.addr(), ntiles.addr(), p / bm),
         ("moe_mx4h_m32", tiles.addr() + 8 * off2 as u64, ntiles.addr() + 4, 2 * e),

@@ -17,7 +17,9 @@ import sys
 
 PREFILL_ONLY = (
     r"^(gemm_i8|gemm_wmma|gemm_w4a8|gemm_w8a8|gemm_mls|moe_w4a8|moe_i8|hc_quant_row"
-    r"|hc_mix_inv|rot_quant_row|deltanet_chunk|attention_wmma|attention_gather|idx_union)"
+    r"|hc_mix_inv|rot_quant_row|deltanet_chunk|attention_wmma|attention_gather(?!_q1)|idx_union"
+    # NemoChonk: its gather (`attention_gather_q1`) runs every decode token, its grouped MoE and score tile do not.
+    r"|moe_sort|moe_mx4|nc_ix_score_t|gemm_bf16_wmma|hadamard128_h)"
 )
 
 
@@ -109,8 +111,8 @@ def main():
     pre = [r for r in rows if pre_start <= r["start"] <= pre_end]
     dec = [r for r in rows if r["start"] > pre_end]
     if a.decode:
-        # sanity check: `deltanet_scan` runs once per linear layer, `moe_route_w` once per MoE layer
-        for probe, per_token in (("deltanet_scan", 36), ("moe_route_w", 49)):
+        # sanity check: `deltanet_scan` / `nc_gdp` run once per linear layer, `moe_route_w` once per MoE layer
+        for probe, per_token in (("deltanet_scan", 36), ("moe_route_w", 49), ("nc_gdp", 32)):
             n = sum(1 for r in dec if r["name"] == probe)
             if n and abs(n / per_token - a.decode) > 0.5:
                 print(f"warning: {probe} x{n} -> {n/per_token:.2f} tokens, asked {a.decode}", file=sys.stderr)

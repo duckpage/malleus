@@ -609,10 +609,12 @@ extern "C" __global__ void __launch_bounds__(256) attention_gather(float* out, c
 // carries one query, the accumulator of a wave is half as wide, and four waves per query mean twice the threads and
 // more resident work per CU. Grid (T, nkv). On gfx1151 this is 33% faster than the four-query union and 29% faster
 // than the per-query kernel on a 25K-token prompt; the narrower block maps better onto 40 CUs.
-extern "C" __global__ void __launch_bounds__(128) attention_gather_q1(float* out, const float* q, const _Float16* kc,
-                                                                     const _Float16* vc, const int* list, const int* cnt,
-                                                                     int T, int cache_pos0, int ctx, int nh, int nkv,
-                                                                     int L, int R, float scale) {
+// PART: keys [split * S, (split + 1) * S) of the query's list only, written as (max, sum, unnormalized output) per q head
+// to part [T * nh][nsplit][HD + 2] for attention_combine (#371).
+template <bool PART>
+__device__ __forceinline__ void gather_q1_impl(float* out, const float* q, const _Float16* kc, const _Float16* vc,
+                                               const int* list, const int* cnt, int cache_pos0, int ctx, int nh,
+                                               int nkv, int L, int R, float scale, int split, int S, int nsplit) {
     __shared__ __attribute__((aligned(16))) _Float16 vt[HD][16 + 8];
     __shared__ __attribute__((aligned(16))) _Float16 ps[4][16][16 + 8];
     __shared__ float sx[4][8][32];
@@ -634,7 +636,8 @@ extern "C" __global__ void __launch_bounds__(128) attention_gather_q1(float* out
     const int pos = cache_pos0 + t, tail0 = (pos + 1) / R * R;
     const int nsel = cnt[t] * R, n = nsel + pos + 1 - tail0;
     const int* kl = list + (size_t)t * L;
-    for (int k0 = 0; k0 < n; k0 += 16) {
+    const int k_lo = PART ? split * S : 0, k_hi = PART ? min(n, (split + 1) * S) : n;
+    for (int k0 = k_lo; k0 < k_hi; k0 += 16) {
         const int j = k0 + lane % 16;
         const int key = j < nsel ? kl[j / R] * R + j % R : (j < n ? tail0 + j - nsel : -1);
         const int kr = key >= 0 && key <= pos ? key : 0;
@@ -696,11 +699,35 @@ extern "C" __global__ void __launch_bounds__(128) attention_gather_q1(float* out
     for (int i = 0; i < 8; ++i) {
         const int r = 2 * i + lane / 16;
         if (r < gs) {
-            float* dst = out + ((size_t)t * nh + kh * gs + r) * HD + dh * 64 + lane % 16;
+            if constexpr (PART) {
+                float* dst = out + (((size_t)t * nh + kh * gs + r) * nsplit + split) * (HD + 2);
+                if (dh == 0 && lane % 16 == 0) dst[0] = m[i], dst[1] = l[i];
 #pragma unroll
-            for (int f = 0; f < 4; ++f) dst[f * 16] = o[f][i] / l[i];
+                for (int f = 0; f < 4; ++f) dst[2 + dh * 64 + f * 16 + lane % 16] = o[f][i];
+            } else {
+                float* dst = out + ((size_t)t * nh + kh * gs + r) * HD + dh * 64 + lane % 16;
+#pragma unroll
+                for (int f = 0; f < 4; ++f) dst[f * 16] = o[f][i] / l[i];
+            }
         }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(128) attention_gather_q1(float* out, const float* q, const _Float16* kc,
+                                                                     const _Float16* vc, const int* list, const int* cnt,
+                                                                     int T, int cache_pos0, int ctx, int nh, int nkv,
+                                                                     int L, int R, float scale) {
+    gather_q1_impl<false>(out, q, kc, vc, list, cnt, cache_pos0, ctx, nh, nkv, L, R, scale, 0, 0, 1);
+}
+
+// The same over S-key splits of each query's list, grid (T, nkv, nsplit): one query alone (decode, a few verify rows)
+// otherwise runs on one block of one CU. attention_combine merges the splits.
+extern "C" __global__ void __launch_bounds__(128) attention_gather_q1s(float* part, const float* q, const _Float16* kc,
+                                                                      const _Float16* vc, const int* list,
+                                                                      const int* cnt, int T, int cache_pos0, int ctx,
+                                                                      int nh, int nkv, int L, int R, float scale,
+                                                                      int S, int nsplit) {
+    gather_q1_impl<true>(part, q, kc, vc, list, cnt, cache_pos0, ctx, nh, nkv, L, R, scale, (int)blockIdx.z, S, nsplit);
 }
 
 // Barrier for a hand-off through LDS only: __syncthreads() also orders global memory, which in WGP mode makes every
