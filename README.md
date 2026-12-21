@@ -13,7 +13,8 @@ Strix Halo): a Rust host and hand-written HIP kernels, built for one objective �
 where the prefill dominates and a general engine pays the most, **with as little slowdown as the context grows** as
 the kernels can give: every model page says how much prefill and decode speed, and how much recall, a model keeps at
 depth. It runs on hardware people already own, with no data
-leaving the machine; it is the engine we run in production and public as proof of the work, and its host, kernels and
+leaving the machine; it is the engine we run in production, the default model server of
+[Famulus](#famulus), our framework for local AI agents, and public as proof of the work, and its host, kernels and
 weight formats come from public sources.
 
 **Models:** NemoChonk-Nano-95B-A7B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Inkling-2-Mini and Hy4-flash; files, sizes and numbers
@@ -23,6 +24,17 @@ are in [docs/models](docs/models/README.md).
 a 1M-token model fits on one machine. On Ornith-1.5-35B-A3B Malleus is **2.1x faster than llama.cpp fresh and 2.8x
 at 131K** (196 against 69 tok/s) — 4.5 minutes for 110K tokens instead of 12.7. Decode is at parity, MTP goes past
 it, and quality sits at `Q4_K_M`.
+
+<a id="famulus"></a>
+
+> [!TIP]
+> <img src="https://raw.githubusercontent.com/duckpage/duckpage-brand/refs/heads/main/brands/famulus/logo/svg/icon/icon.svg" alt="Famulus" width="56" height="56" align="left">
+>
+> **Famulus: local AI agents, built for Malleus.** DuckPage's open-source framework for agents that work on your own
+> machines: it takes the incoming work (an email, a webhook, a chat message), hands it to an agent with a real
+> workspace, and lets a person watch every run. Modules add email, chat and Odoo; Malleus is its default model server.
+>
+> **[github.com/duckpage/famulus →](https://github.com/duckpage/famulus)**
 
 ## Status
 
