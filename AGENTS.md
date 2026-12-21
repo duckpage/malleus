@@ -66,6 +66,26 @@ The GitHub defaults (`bug`, `enhancement`, `question`, `invalid`, `duplicate`, `
 meaning and go **on top of** an area label, not instead of it. `good first issue` and `help wanted` are for
 work that is open to someone outside the project.
 
+## Releases
+
+- **The version is a tag the owner pushes** (`v*`): `build-image.yml` builds the image and the tarball and attaches them
+  to the release. The notes are written by hand, by topic, from the pull requests merged since the previous tag.
+- **Thank the people from outside DuckPage.** The DuckPage accounts are `badstorm`, `marcoolimpi` and `duckpagedev`;
+  every other author is a contributor. The notes end with a `## Thanks` section, one line per contributor of the
+  release, saying what they brought, plus `, first contribution` on their first one:
+
+  ```markdown
+  ## Thanks
+
+  - **@hpr** — the Muse Glimmer 1.5 text decoder (#363), first contribution.
+  ```
+
+- **Then GitHub's own block, generated, not written.** Ask GitHub for the notes of the new tag against the previous one
+  (`POST /repos/duckpage/malleus/releases/generate-notes` with `tag_name`, `previous_tag_name` and `target_commitish`;
+  it works before the tag exists), keep its `## New Contributors` section and its `**Full Changelog**` line, and append
+  them after `## Thanks`. Its "What's Changed" list is dropped: the notes by topic already say it.
+  `.github/release.yml` keeps the DuckPage accounts out of what it generates.
+
 ## Commits
 
 - **Commit on your topic branch — committing is expected, do not ask for permission.** You push that
