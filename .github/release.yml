@@ -1,0 +1,8 @@
+# What GitHub generates for a release (the API's generate-notes and "Generate release notes"): the DuckPage accounts
+# are left out, so its "New Contributors" and its list show only people from outside. See AGENTS.md, Releases.
+changelog:
+  exclude:
+    authors:
+      - badstorm
+      - marcoolimpi
+      - duckpagedev
