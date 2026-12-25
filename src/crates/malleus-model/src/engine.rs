@@ -972,6 +972,7 @@ impl Model {
             // A family that keeps its state in the session's own graph (Inkling-2): the buffers above are the generic
             // stack's and hold nothing for it, so what a restore needs comes from here.
             inkling2: s.inkling2.as_deref().map(crate::inkling2::new_snap).transpose()?,
+            nemochonk: s.nemochonk.as_deref().map(|c| c.new_snap()).transpose()?,
         })
     }
 
@@ -985,6 +986,11 @@ impl Model {
             _ => bail!("snapshot of another family: the inkling2 state is on one side only"),
         }
         let st = Stream::null();
+        match (s.nemochonk.as_deref(), snap.nemochonk.as_mut()) {
+            (Some(c), Some(p)) => c.save(p, &st)?,
+            (None, None) => {}
+            _ => bail!("snapshot of another session: the nemochonk MTP state is on one side only"),
+        }
         copy_states(&mut snap.conv, &s.conv, &st)?;
         copy_states(&mut snap.rec, &s.rec, &st)?;
         copy_states(&mut snap.idx_tk, &s.idx_tk, &st)?;
@@ -1066,6 +1072,11 @@ impl Model {
             cp(tk, btk)?;
             cp(tp, btp)?;
         }
+        match (s.nemochonk.as_deref_mut(), &snap.nemochonk) {
+            (Some(c), Some(p)) => c.restore(p, snap.len, &st)?,
+            (None, None) => {}
+            _ => bail!("restore of another session: the nemochonk MTP state is on one side only"),
+        }
         st.synchronize()?;
         s.len = snap.len;
         s.next_pos = snap.next_pos;
@@ -1113,6 +1124,9 @@ impl Model {
         s.idx_cache_len = 0;
         if let Some(c) = s.inkling2.as_mut() {
             c.reset()?;
+        }
+        if let Some(c) = s.nemochonk.as_deref_mut() {
+            c.reset();
         }
         Ok(())
     }

@@ -332,6 +332,69 @@ pub(crate) struct Spec {
     tok: DeviceBuffer,
 }
 
+/// What a prompt snapshot keeps of the MTP state: its cache rows are positional like the KV, so the committed length
+/// and the rows still waiting for the head are enough to put it back in line with the session (#385).
+pub(crate) struct SpecSnap {
+    len: usize,
+    pend: usize,
+    pend_next: Vec<u32>,
+    h: DeviceBuffer,
+}
+
+impl SpecSnap {
+    pub(crate) fn bytes(&self) -> usize {
+        self.h.len()
+    }
+}
+
+impl Spec {
+    /// Every row the MTP cache holds is one the session holds, and outside a verify the pending rows close the gap.
+    fn check(&self, sess_len: usize) {
+        debug_assert!(
+            self.len <= sess_len && (self.verify.is_some() || self.len + self.pend == sess_len),
+            "nemochonk MTP out of line: {} + {} pending against a session of {sess_len}",
+            self.len,
+            self.pend
+        );
+    }
+
+    /// Back to an empty session.
+    pub(crate) fn reset(&mut self) {
+        self.len = 0;
+        self.pend = 0;
+        self.pend_next.clear();
+        self.verify = None;
+    }
+
+    pub(crate) fn new_snap(&self) -> Result<SpecSnap> {
+        Ok(SpecSnap {
+            len: 0,
+            pend: 0,
+            pend_next: Vec::new(),
+            h: DeviceBuffer::alloc(self.h.len())?,
+        })
+    }
+
+    pub(crate) fn save(&self, snap: &mut SpecSnap, st: &malleus_device::Stream) -> Result<()> {
+        ensure!(self.verify.is_none(), "snapshot during a nemochonk verify");
+        crate::session::copy_state(&mut snap.h, &self.h, st)?;
+        snap.len = self.len;
+        snap.pend = self.pend;
+        snap.pend_next = self.pend_next.clone();
+        Ok(())
+    }
+
+    pub(crate) fn restore(&mut self, snap: &SpecSnap, sess_len: usize, st: &malleus_device::Stream) -> Result<()> {
+        crate::session::copy_state(&mut self.h, &snap.h, st)?;
+        self.len = snap.len;
+        self.pend = snap.pend;
+        self.pend_next = snap.pend_next.clone();
+        self.verify = None;
+        self.check(sess_len);
+        Ok(())
+    }
+}
+
 /// Whether drafting uses the MTP head: the file carries it and `MALLEUS_NC_MTP=1` (opt-in until it is measured).
 pub(crate) fn has_draft(model: &Model) -> bool {
     model.nemochonk.as_ref().is_some_and(|w| w.mtp.is_some()) && std::env::var("MALLEUS_NC_MTP").is_ok_and(|v| v == "1")
@@ -1032,6 +1095,9 @@ pub(crate) fn forward(
     st.synchronize()?;
     sess.len += t;
     sess.next_pos += t as i64;
+    if let Some(spec) = sess.nemochonk.as_deref() {
+        spec.check(sess.len);
+    }
     Ok(logits.download(n_logits * g.vocab)?)
 }
 
@@ -1575,6 +1641,7 @@ pub(crate) fn rollback(model: &Model, sess: &mut Session, n: usize) -> Result<()
     sess.next_pos -= n as i64;
     spec.pend = keep;
     spec.pend_next = toks[1..keep].to_vec();
+    spec.check(sess.len);
     crate::hy4::draft_fared(sess, n);
     Ok(())
 }
