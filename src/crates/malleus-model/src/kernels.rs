@@ -130,6 +130,7 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "nc_ix_key",
             "nc_ix_score",
             "nc_ix_score_t",
+            "nc_ix_score_wmma",
             "nc_vis_rope",
             "nc_vis_attn",
             "nc_vis_attn_wmma",

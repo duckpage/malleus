@@ -50,12 +50,13 @@ computed in bf16 (11.2 %, 0.995). Through the API it reads printed text and name
 
 ## Speed
 
-`malleus bench --prompt 8192 --chunk 8192 --decode 32`, branch `perf/nemochonk-gfx1151`, 2026-12-21, two interleaved
-runs each:
+`malleus bench --prompt 8192 --chunk 8192 --decode 32`. gfx1151: branch `perf/nemochonk-indexer-prefill`
+(the indexer scored on WMMA in prefill), 2026-12-25, two interleaved runs at 8K and 128K, one at 384K. gfx1150: branch
+`perf/nemochonk-gfx1151`, 2026-12-21, before the WMMA indexer:
 
 | machine | prefill 8K | prefill 128K | prefill 384K | decode 8K | decode 128K | decode 384K |
 |---|---|---|---|---|---|---|
-| gfx1151 (Radeon 8060S, 128 GB) | 1304 tok/s | 788 tok/s (60 %) | 419 tok/s (32 %) | 38.6 tok/s | 37.0 tok/s (96 %) | 33.9 tok/s (88 %) |
+| gfx1151 (Radeon 8060S, 128 GB) | 1368 tok/s | 1124 tok/s (82 %) | 787 tok/s (57 %) | 38.6 tok/s | 36.9 tok/s (96 %) | 33.8 tok/s (88 %) |
 | gfx1150 (Radeon 890M, 96 GB) | 405 tok/s | 246 tok/s (61 %) | not measured | 17.3 tok/s | 16.4 tok/s (95 %) | not measured |
 
 `MALLEUS_PREFILL_CHUNK=8192` is the faster setting on both machines (gfx1151 at chunk 2048: 1035 tok/s at 8K) and
@@ -63,7 +64,12 @@ fits: 67.3 GiB live on the device at 409 600 tokens of context.
 
 Recall at depth (`bench/needle.py --neutral`, a fact at 10/50/90 % of the text, served at `MALLEUS_CTX=409600`): 6/6
 at 9K and 135K tokens on gfx1150; 9/9 at 9K, 135K and 297K on gfx1151 (the 297K case at 90 % answers with
-`max_tokens 4096`: it reasons past 1024).
+`max_tokens 4096`: it reasons past 1024); 9/9 again with the WMMA indexer (chunk 8192, served prefill 1112 tok/s at
+297K).
+
+The prefill indexer scores in fp16 on the matrix cores (the release scores in fp8): its selections agree with the f32
+scores on 99.98 % of the keys at every depth up to 128K (the worst row 99.8 %), and the golden is unchanged.
+`NC_IXW=0` goes back to the f32 kernel.
 
 An image costs 1.6 s in the tower at 1944 patches (900×600, 486 prompt rows plus one break per row); the tower is
 quadratic in the patches, capped at 2048 by `MALLEUS_VISION_MAX_PATCHES`.
@@ -97,6 +103,6 @@ not turn it off. Mistral recommends `temperature 1.0`, `top_p 1.0`, `min_p 0.005
 
 ## Open
 
-- Speed (#371): prefill toward 1400 tok/s and served decode toward 60 tok/s on gfx1151 — the indexer's prefill
-  scoring, the grouped MoE GEMMs and the launch gaps of the serial step.
+- Speed (#371): served decode toward 60 tok/s on gfx1151 — the grouped MoE GEMMs, the serial DeltaProduct in
+  prefill and the launch gaps of the serial step. The WMMA indexer is not measured on gfx1150 yet.
 - Images on gfx1151: not measured.

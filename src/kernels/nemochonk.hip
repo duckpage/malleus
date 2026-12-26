@@ -1038,10 +1038,67 @@ extern "C" __global__ void __launch_bounds__(256) nc_vis_layout(float* out, cons
 }
 
 #if __has_builtin(__builtin_amdgcn_wmma_f32_16x16x16_f16_w32)
-// nc_vis_attn on WMMA (f16 operands, fp32 accumulation, online softmax in base 2): one block per 64 queries of one
-// head, four waves of 16 queries, keys staged 64 at a time; q, k, v [P, H, 128].
 typedef _Float16 nc_h16 __attribute__((ext_vector_type(16)));
 typedef float nc_f8 __attribute__((ext_vector_type(8)));
+
+// nc_ix_score_t on fp16 WMMA for 4 index heads: the 16 rows of a fragment are 4 queries x 4 heads, so a key's dot with
+// every head of 4 queries is one 16x16x128 product, and a query's score sums its 4 rows. Grid (keys / 256, T / 32):
+// the block stages 32 queries in LDS, each wave keeps 32 keys in registers and walks the 8 groups of 4 queries.
+// Not bit-equal to the f32 kernel: q is rounded to fp16 (the release scores in fp8).
+extern "C" __global__ void __launch_bounds__(256) nc_ix_score_wmma(float* score, const float* q, const float* wts,
+                                                                   const _Float16* keys, int pos0, int stride, int T) {
+    constexpr int D = 128, NH = 4, QT = 32, QS = D + 8;
+    __shared__ __attribute__((aligned(16))) _Float16 qs[QT / 4][16][QS];
+    __shared__ float ws[QT][NH];
+    const int tid = threadIdx.x, wave = tid / 32, lane = tid % 32, hi = lane / 16;
+    const int t0 = blockIdx.y * QT, k0 = blockIdx.x * 256;
+    const int nmax = pos0 + min(t0 + QT, T);  // keys of the tile's last row
+    if (k0 >= nmax) return;
+    for (int e = tid; e < QT * NH * D; e += 256) {
+        const int ql = e / (NH * D), h = (e / D) % NH, d = e % D;
+        qs[ql / 4][(ql % 4) * NH + h][d] =
+            t0 + ql < T ? (_Float16)q[(size_t)(t0 + ql) * NH * D + h * D + d] : (_Float16)0.f;
+    }
+    if (tid < QT * NH) ws[tid / NH][tid % NH] = t0 + tid / NH < T ? wts[(size_t)(t0 + tid / NH) * NH + tid % NH] : 0.f;
+    const int kw = k0 + wave * 32;
+    nc_h16 b[2][D / 16];
+#pragma unroll
+    for (int f = 0; f < 2; ++f) {
+        const int s = min(kw + f * 16 + lane % 16, nmax - 1);
+#pragma unroll
+        for (int kf = 0; kf < D / 16; ++kf) b[f][kf] = *(const nc_h16*)(keys + (size_t)s * D + kf * 16);
+    }
+    __syncthreads();
+    if (kw >= nmax) return;
+    for (int g = 0; g < QT / 4; ++g) {
+#pragma unroll
+        for (int f = 0; f < 2; ++f) {
+            nc_f8 acc = (nc_f8){0, 0, 0, 0, 0, 0, 0, 0};
+#pragma unroll
+            for (int kf = 0; kf < D / 16; ++kf) {
+                const nc_h16 a = *(const nc_h16*)&qs[g][lane % 16][kf * 16];
+                acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a, b[f][kf], acc);
+            }
+            // acc[r] is row 2r + hi: query r / 2 of the group, head 2 (r % 2) + hi
+            float part[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float* w = ws[g * 4 + j];
+                part[j] = w[hi] * fmaxf(acc[2 * j], 0.f) + w[2 + hi] * fmaxf(acc[2 * j + 1], 0.f);
+                part[j] += __shfl_xor(part[j], 16, 32);
+            }
+            const int s = kw + f * 16 + lane % 16;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const int ql = g * 4 + 2 * hi + j, t = t0 + ql;
+                if (t < T && s <= pos0 + t) score[(size_t)t * stride + s] = part[2 * hi + j];
+            }
+        }
+    }
+}
+
+// nc_vis_attn on WMMA (f16 operands, fp32 accumulation, online softmax in base 2): one block per 64 queries of one
+// head, four waves of 16 queries, keys staged 64 at a time; q, k, v [P, H, 128].
 extern "C" __global__ void __launch_bounds__(128) nc_vis_attn_wmma(float* out, const float* q, const float* k,
                                                                    const float* v, int P, int H, float scale) {
     constexpr int D = 128, KT = 64, NF = D / 16;
