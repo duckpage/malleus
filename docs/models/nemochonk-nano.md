@@ -50,14 +50,18 @@ computed in bf16 (11.2 %, 0.995). Through the API it reads printed text and name
 
 ## Speed
 
-`malleus bench --prompt 8192 --chunk 8192 --decode 32`. gfx1151: branch `perf/nemochonk-indexer-prefill`
-(the indexer scored on WMMA in prefill), 2026-12-25, two interleaved runs at 8K and 128K, one at 384K. gfx1150: branch
-`perf/nemochonk-gfx1151`, 2026-12-21, before the WMMA indexer:
+`malleus bench --prompt 8192 --chunk 8192 --decode 32`, v0.3.5 (the indexer scored on WMMA in prefill, #387).
+gfx1151: 2026-12-25, two interleaved runs at 8K and 128K, one at 384K. gfx1150: the released image, 2026-12-26, two
+interleaved runs at 8K and one at 128K, on `nemochonk-nano-95b-a7b-uncensored-mls4-mls8.malleus` (the same layout and
+size as the published file):
 
 | machine | prefill 8K | prefill 128K | prefill 384K | decode 8K | decode 128K | decode 384K |
 |---|---|---|---|---|---|---|
 | gfx1151 (Radeon 8060S, 128 GB) | 1368 tok/s | 1124 tok/s (82 %) | 787 tok/s (57 %) | 38.6 tok/s | 36.9 tok/s (96 %) | 33.8 tok/s (88 %) |
-| gfx1150 (Radeon 890M, 96 GB) | 405 tok/s | 246 tok/s (61 %) | not measured | 17.3 tok/s | 16.4 tok/s (95 %) | not measured |
+| gfx1150 (Radeon 890M, 96 GB) | 422 tok/s | 314 tok/s (74 %) | not measured | 17.5 tok/s | 16.6 tok/s (95 %) | not measured |
+
+The WMMA indexer lifts the prefill at 128K by 43 % on gfx1151 (788 tok/s on v0.3.4) and by 41 % on gfx1150 (223 tok/s
+on v0.3.4, same run conditions); the decode does not change.
 
 `MALLEUS_PREFILL_CHUNK=8192` is the faster setting on both machines (gfx1151 at chunk 2048: 1035 tok/s at 8K) and
 fits: 67.3 GiB live on the device at 409 600 tokens of context.
@@ -104,5 +108,6 @@ not turn it off. Mistral recommends `temperature 1.0`, `top_p 1.0`, `min_p 0.005
 ## Open
 
 - Speed (#371): served decode toward 60 tok/s on gfx1151 — the grouped MoE GEMMs, the serial DeltaProduct in
-  prefill and the launch gaps of the serial step. The WMMA indexer is not measured on gfx1150 yet.
+  prefill and the launch gaps of the serial step.
+- gfx1150 at 384K: not measured.
 - Images on gfx1151: not measured.
