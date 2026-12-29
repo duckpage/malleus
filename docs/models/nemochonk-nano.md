@@ -16,6 +16,10 @@ On Hugging Face: [`duckpage/nemochonk-nano-95b-a7b-preview-malleus`](https://hug
 | file | dense linears | experts | on disk | on the device |
 |---|---|---|---|---|
 | `nemochonk-nano-95b-a7b-mls4-mls8.malleus` | MLS4 GPTQ (decode) + MLS8 copy (prefill), head MLS8 | MXFP4 as released | 59.9 GB | 55.5 GB |
+| `nemochonk-nano-95b-a7b-mlsb3-mls8.malleus` | the same | in bands: the 128 most used of a layer in MXFP4, the other 384 in MLS3 (GPTQ) | 50.4 GB | 49.5 GB |
+
+The banded file is the one for gfx90c, where the other does not fit; on gfx1150 and gfx1151 use `mls4-mls8` (the banded
+experts run on the SIMD kernels there too: 265 against 409 tok/s of prefill at 8K on gfx1150).
 
 The routed experts stay in the release's MXFP4: requantizing them to MLS4 adds 10.5 % weight error, as much as
 round-to-nearest on a Gaussian, for no gain in bytes. Their prefill GEMMs widen the e2m1 codes to int8 exactly. The
@@ -25,6 +29,10 @@ tower runs from the MLS8 copy of its linears; the MTP head is in the file, opt-i
 ```sh
 malleus convert --model /models/nemochonk-src --out /models/nemochonk-nano-95b-a7b-mls4-mls8.malleus \
   --prefill-int8 --mls4-from /calib/nemochonk-nano
+# the banded file, from the first one and the experts of scripts/nemochonk_expert_calibrate.py
+scripts/band_plan.py --family nemochonk --report /calib/nemochonk-experts/report.json --bands 4/4:128,3/3:rest --out plan.json
+malleus band --model /models/nemochonk-nano-95b-a7b-mls4-mls8.malleus --plan plan.json --experts-from /calib/nemochonk-experts \
+  --out /models/nemochonk-nano-95b-a7b-mlsb3-mls8.malleus
 ```
 
 ## Quality
@@ -42,7 +50,17 @@ On branch `perf/nemochonk-gfx1151` (gfx1151): 653/741 on the prompt path and 601
 
 Agent task (`docs/benchmarks.md#agent-tasks`, `famulus-reminders`, pi 1.10.0 at `high`): **98.6** on this file, the
 same score and the same single failed case as `mistralai/mistral-5-nano` on OpenRouter (Mistral provider, the
-release's own precision: MXFP4 experts, FP8 linears).
+release's own precision: MXFP4 experts, FP8 linears). The banded file scores the same **98.6**, with the same failed
+case (gfx1150, 2026-12-23).
+
+The banded file on the same golden:
+
+| machine | path | last-token top-1 | all-position argmax | worst KL |
+|---|---|---|---|---|
+| gfx1150 | prompt | 20/20 | 612/741 | 0.017 |
+| gfx1150 | decode | 20/20 | 613/741 | 0.023 |
+| gfx90c | prompt | 20/20 | 605/741 | 0.017 |
+| gfx90c | decode (4 of the prompts) | 4/4 | 170/260 | 0.023 |
 
 Vision tower against a torch f32 reference from the release weights (`scripts/nemochonk_vision_ref.py`, a 900×600
 image, 1944 patches): relative error 6.0 %, mean cosine 0.998 over the image rows — closer than the same reference
@@ -65,6 +83,20 @@ on v0.3.4, same run conditions); the decode does not change.
 
 `MALLEUS_PREFILL_CHUNK=8192` is the faster setting on both machines (gfx1151 at chunk 2048: 1035 tok/s at 8K) and
 fits: 67.3 GiB live on the device at 409 600 tokens of context.
+
+**gfx90c** (Ryzen 7 5825U, 61 GB), the banded file, engine #382, 2026-12-29, `malleus bench --prompt 2048 --chunk 2048
+--decode 32 --depth 2048,32768`, single runs:
+
+| depth | prefill | decode |
+|---|---|---|
+| 2K | 94.6 tok/s | 8.1 tok/s |
+| 32K | 82.6 tok/s (87 %) | 7.8 tok/s (96 %) |
+
+Served at `MALLEUS_CTX=262144` (chunk 2048), one request at a time: 92 tok/s prefill and 8.0 decode at 8K, 76.4 and 7.6
+at 124K (a 124K prompt takes 27 minutes). Recall 4/4: 3/3 at 8K (10/50/90 % of the text) and 1/1 at 124K (50 %).
+
+MTP does not pay on gfx90c: served greedy decode on six prompts, 128 tokens each, is 8.1 tok/s without it, 6.2 at depth 1
+and 4.8 at depth 2 (`spec-exact` is bit-identical). Leave `MALLEUS_NC_MTP` off there.
 
 Recall at depth (`bench/needle.py --neutral`, a fact at 10/50/90 % of the text, served at `MALLEUS_CTX=409600`): 6/6
 at 9K and 135K tokens on gfx1150; 9/9 at 9K, 135K and 297K on gfx1151 (the 297K case at 90 % answers with
@@ -97,7 +129,7 @@ gfx1151.
 |---|---|
 | gfx1150 | runs: text, images, the numbers above; MTP +4 % |
 | gfx1151 | runs: text, the numbers above, MTP at depth 2; images not measured |
-| gfx90c | does not fit: ~57 GB of weights against 61 GB of memory, and the MXFP4 experts and the sparse attention have no SIMD kernels |
+| gfx90c | runs the banded file on the SIMD kernels: text, the numbers above, 256K of context loads with 6.6 GB of the host's memory left (`MALLEUS_CTX=262144`), 5.2 GB after a 124K prompt; `mls4-mls8` does not fit (55.5 GB of weights against 61 GB of memory); images not measured |
 | CPU | not supported: no CPU kernel for the MXFP4 experts or the Gated DeltaProduct |
 
 ## Use
