@@ -965,74 +965,80 @@ extern "C" __global__ void __launch_bounds__(128) nc_rot_rows(float* x, const in
 }
 
 // The grouped MoE of a target without matrix cores (gfx90c, #382): the (token, slot) pairs sorted by expert
-// (`moe_sort` tiles of NC_GT_ROWS), one block per tile and 512 output rows, two rows a thread. The tile's activations
-// [rows, K] fp32 are staged NC_GK at a time in LDS and the expert's rows are streamed once per tile, where the
-// per-pair kernel reads them once per pair. mode 1 stores the clamped squared ReLU, mode 0 the value; rows of `out` are
-// the sorted rows. One band of experts a launch (NcBand).
+// (`moe_sort` tiles of NC_GT_ROWS), one block per tile and 512 output rows, two rows a thread. Every lane multiplies
+// the same activations, so they come through the scalar cache into SGPRs: no LDS, no barrier, and few enough VGPRs
+// for several waves a SIMD to hide the weight reads. mode 1 stores the clamped squared ReLU, mode 0 the value; rows
+// of `out` are the sorted rows. One band of experts a launch (NcBand).
 #define NC_GT_ROWS 16
 #define NC_GK 64
 #define NC_GRPT 2
-template <int W>
-__device__ __forceinline__ void nc_moe_simd(float* out, const float* xg, const uint8_t* q, const void* s,
-                                            const int* offs, const int2* tiles, const int* ntiles, int N, int K,
-                                            int mode, float clamp, int e_lo, int e_hi) {
-    const int tile = blockIdx.x;
-    if (tile >= *ntiles) return;
-    const int2 td = tiles[tile];
-    if (td.x < e_lo || td.x >= e_hi) return;
-    const int e = td.x, r0 = offs[e] + td.y, rows = min(NC_GT_ROWS, offs[e + 1] - r0);
-    if (rows <= 0) return;
-    const size_t eb = e - e_lo, rb = NcBand<W>::row_bytes(K);
+typedef float nc_f4s __attribute__((ext_vector_type(4)));
+typedef const __attribute__((address_space(4))) nc_f4s* nc_sptr;  // constant space: a uniform read is an s_load
+template <int W, int R>
+__device__ __forceinline__ void nc_moe_rows(float* out, const float* xg, const uint8_t* q, const void* s, size_t eb,
+                                            int r0, int rows, int N, int K, int mode, float clamp) {
+    const size_t rb = NcBand<W>::row_bytes(K);
     const int n0 = blockIdx.y * (256 * NC_GRPT) + threadIdx.x * NC_GRPT;
-    __shared__ float xs[NC_GT_ROWS][NC_GK + 4];
-    float acc[NC_GRPT][NC_GT_ROWS];
+    float acc[NC_GRPT][R];
 #pragma unroll
     for (int r = 0; r < NC_GRPT; ++r)
 #pragma unroll
-        for (int a = 0; a < NC_GT_ROWS; ++a) acc[r][a] = 0.f;
+        for (int a = 0; a < R; ++a) acc[r][a] = 0.f;
     for (int k0 = 0; k0 < K; k0 += NC_GK) {
-        __syncthreads();
-        for (int i = threadIdx.x * 4; i < NC_GT_ROWS * NC_GK; i += 256 * 4) {
-            const int a = i / NC_GK, kk = i % NC_GK, tt = min(a, rows - 1);
-            *(float4*)&xs[a][kk] = *(const float4*)(xg + (size_t)(r0 + tt) * K + k0 + kk);
-        }
-        __syncthreads();
+        // the NC_GK weights of this step: 8 words of MXFP4, 6 of MLS3, 4 of MLS2
+        uint32_t w[NC_GRPT][8];
+        float sc[NC_GRPT][2];
 #pragma unroll
         for (int r = 0; r < NC_GRPT; ++r) {
             const int n = min(n0 + r, N - 1);
             const uint8_t* qn = q + (eb * N + n) * rb + (size_t)k0 * W / 8;
-            // the NC_GK weights of this step: 8 words of MXFP4, 6 of MLS3, 4 of MLS2
-            uint32_t w[8];
-            float sc[2];
             if constexpr (W == 4) {
                 const uint4 w0 = *(const uint4*)qn, w1 = *(const uint4*)(qn + 16);
-                w[0] = w0.x, w[1] = w0.y, w[2] = w0.z, w[3] = w0.w, w[4] = w1.x, w[5] = w1.y, w[6] = w1.z, w[7] = w1.w;
+                w[r][0] = w0.x, w[r][1] = w0.y, w[r][2] = w0.z, w[r][3] = w0.w;
+                w[r][4] = w1.x, w[r][5] = w1.y, w[r][6] = w1.z, w[r][7] = w1.w;
                 const uint8_t* sn = (const uint8_t*)s + (eb * N + n) * (K / 32) + k0 / 32;
-                sc[0] = __uint_as_float(((uint32_t)sn[0]) << 23);
-                sc[1] = __uint_as_float(((uint32_t)sn[1]) << 23);
+                sc[r][0] = __uint_as_float(((uint32_t)sn[0]) << 23);
+                sc[r][1] = __uint_as_float(((uint32_t)sn[1]) << 23);
             } else {
 #pragma unroll
                 for (int i = 0; i < 2 * W; i += 2) {
                     const uint2 v = *(const uint2*)(qn + 4 * i);
-                    w[i] = v.x, w[i + 1] = v.y;
+                    w[r][i] = v.x, w[r][i + 1] = v.y;
                 }
-                sc[0] = sc[1] = __half2float(((const __half*)s)[(eb * N + n) * (K / 128) + k0 / 128]);
+                sc[r][0] = sc[r][1] = __half2float(((const __half*)s)[(eb * N + n) * (K / 128) + k0 / 128]);
+            }
+        }
+#pragma unroll
+        for (int k4 = 0; k4 < NC_GK; k4 += 4) {
+            nc_f4s x[R];
+            // The empty asms keep the reads of a step after the FMAs of the one before, and the addresses a chain:
+            // hoisted together they do not fit the SGPRs and spill.
+            const char* p = (const char*)(xg + (size_t)r0 * K + k0 + k4);
+            __asm__ volatile("" : "+s"(p), "+v"(acc[0][0]));
+#pragma unroll
+            for (int a = 0; a < R; ++a) {
+                x[a] = *(nc_sptr)p;
+                p += a < rows - 1 ? (size_t)K * 4 : 0;
+                __asm__("" : "+s"(p));
             }
 #pragma unroll
-            for (int kk = 0; kk < NC_GK; ++kk) {
-                float wv;
-                if constexpr (W == 4) {
-                    wv = e2m1((w[kk / 8] >> (4 * (kk % 8))) & 15) * sc[kk / 32];
-                } else if constexpr (W == 3) {
-                    const int b = 3 * kk, i = b >> 5, sh = b & 31;
-                    const uint32_t c = __funnelshift_r(w[i], i < 5 ? w[i + 1] : 0u, sh) & 7u;
-                    wv = (float)((int)c - 4) * sc[0];
-                } else {
-                    const uint32_t c = (w[kk / 16] >> (2 * (kk % 16))) & 3u;
-                    wv = ((float)c - 1.5f) * sc[0];
-                }
+            for (int kk = k4; kk < k4 + 4; ++kk) {
 #pragma unroll
-                for (int a = 0; a < NC_GT_ROWS; ++a) acc[r][a] = fmaf(xs[a][kk], wv, acc[r][a]);
+                for (int r = 0; r < NC_GRPT; ++r) {
+                    float wv;
+                    if constexpr (W == 4) {
+                        wv = e2m1((w[r][kk / 8] >> (4 * (kk % 8))) & 15) * sc[r][kk / 32];
+                    } else if constexpr (W == 3) {
+                        const int b = 3 * kk, i = b >> 5, sh = b & 31;
+                        const uint32_t c = __funnelshift_r(w[r][i], i < 5 ? w[r][i + 1] : 0u, sh) & 7u;
+                        wv = (float)((int)c - 4) * sc[r][0];
+                    } else {
+                        const uint32_t c = (w[r][kk / 16] >> (2 * (kk % 16))) & 3u;
+                        wv = ((float)c - 1.5f) * sc[r][0];
+                    }
+#pragma unroll
+                    for (int a = 0; a < R; ++a) acc[r][a] = fmaf(x[a][kk - k4], wv, acc[r][a]);
+                }
             }
         }
     }
@@ -1041,7 +1047,7 @@ __device__ __forceinline__ void nc_moe_simd(float* out, const float* xg, const u
         const int n = n0 + r;
         if (n >= N) break;
 #pragma unroll
-        for (int a = 0; a < NC_GT_ROWS; ++a) {
+        for (int a = 0; a < R; ++a) {
             if (a >= rows) break;
             float v = acc[r][a];
             if (mode == 1) {
@@ -1052,6 +1058,26 @@ __device__ __forceinline__ void nc_moe_simd(float* out, const float* xg, const u
             out[(size_t)(r0 + a) * N + n] = v;
         }
     }
+}
+
+template <int W>
+__device__ __forceinline__ void nc_moe_simd(float* out, const float* xg, const uint8_t* q, const void* s,
+                                            const int* offs, const int2* tiles, const int* ntiles, int N, int K,
+                                            int mode, float clamp, int e_lo, int e_hi) {
+    typedef const __attribute__((address_space(4))) int* sint;
+    const int tile = blockIdx.x;
+    if (tile >= *(sint)ntiles) return;
+    const int e = ((sint)tiles)[2 * tile], r0 = ((sint)offs)[e] + ((sint)tiles)[2 * tile + 1];
+    if (e < e_lo || e >= e_hi) return;
+    const int rows = min(NC_GT_ROWS, ((sint)offs)[e + 1] - r0);
+    if (rows <= 0) return;
+    // the last tile of an expert is a partial one: it pays for the rows it has
+    if (rows > 8)
+        nc_moe_rows<W, 16>(out, xg, q, s, e - e_lo, r0, rows, N, K, mode, clamp);
+    else if (rows > 4)
+        nc_moe_rows<W, 8>(out, xg, q, s, e - e_lo, r0, rows, N, K, mode, clamp);
+    else
+        nc_moe_rows<W, 4>(out, xg, q, s, e - e_lo, r0, rows, N, K, mode, clamp);
 }
 
 #define NC_MOE_SIMD(name, W)                                                                                         \
