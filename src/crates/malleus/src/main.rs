@@ -276,10 +276,10 @@ enum Cmd {
         #[arg(long, value_delimiter = ',')]
         keep: Vec<String>,
     },
-    /// Rewrite a hy4 model file with the routed experts of the planned layers in bands of MLS4, MLS3 and MLS2: each
-    /// layer's experts reordered (most used first) with the router rows, every band at its width (#344)
+    /// Rewrite a hy4 or NemoChonk model file with the routed experts of the planned layers in bands of 4, 3 and 2
+    /// bits: each layer's experts reordered (most used first) with the router rows, every band at its width (#344)
     Band {
-        /// The hy4 model file to read (its routed experts are the 4-bit source)
+        /// The hy4 or NemoChonk model file to read (its routed experts are the 4-bit source)
         #[arg(long)]
         model: PathBuf,
         /// The banded model file to write
@@ -288,7 +288,8 @@ enum Cmd {
         /// JSON plan: `{"layers": {"<layer>": {"order": [...], "bands": [[experts, gate_up_bits, down_bits], ...]}}}`
         #[arg(long)]
         plan: PathBuf,
-        /// `scripts/calibrate.py --expert-low-widths` output: the experts of the 3- and 2-bit bands
+        /// The experts of the 3- and 2-bit bands: `scripts/calibrate.py --expert-low-widths` (hy4) or
+        /// `scripts/nemochonk_expert_calibrate.py` (NemoChonk) output
         #[arg(long)]
         experts_from: Option<PathBuf>,
     },

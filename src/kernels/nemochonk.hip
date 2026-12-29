@@ -1,6 +1,7 @@
 // NemoChonk-Nano (Mistral 5): the pieces of its graph the other families do not have (#359). The first versions are
 // written for correctness against scripts/nemochonk_ref.py; the speed work comes after the golden.
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <stdint.h>
 
 typedef uint16_t bf16_t;
@@ -8,6 +9,16 @@ typedef uint16_t bf16_t;
 __device__ __forceinline__ float bf2f(bf16_t v) { return __uint_as_float(((uint32_t)v) << 16); }
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + __expf(-x)); }
+
+// fdot2 where the target has it (dot10-insts); two fp32 FMAs on one without (gfx90c), the same products (#382).
+template <typename H2>
+__device__ __forceinline__ float nc_fdot2(H2 a, H2 b, float c) {
+#if __has_builtin(__builtin_amdgcn_fdot2)
+    return __builtin_amdgcn_fdot2(a, b, c, false);
+#else
+    return fmaf((float)a.y, (float)b.y, fmaf((float)a.x, (float)b.x, c));
+#endif
+}
 
 __device__ __forceinline__ float warp_sum32(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor(v, o, 32);
@@ -805,21 +816,35 @@ __device__ __forceinline__ nc_h2 mx4_h2(uint32_t v, int k) {
     return __builtin_bit_cast(nc_h2, h);
 }
 
+// The weights of an expert band (#382): W 4 is the release's MXFP4 (`q` [E, N, K/2] e2m1 pairs, `s` [E, N, K/32] e8m0),
+// W 3 and 2 are MLS3 and MLS2 (`q` [E, N, K*W/8] LSB-first codes, `s` [E, N, K/128] fp16) read on rotated inputs.
+// A band holds the experts e_lo .. e_hi - 1, expert e_lo first; pairs on other experts are left to their band.
+template <int W>
+struct NcBand {
+    static constexpr size_t row_bytes(int K) { return W == 4 ? (size_t)K / 2 : (size_t)K * W / 8; }
+};
+
+// MLS levels as fp16: MLS3 is the code - 4, MLS2 the code - 1.5 (the e2m1 grid -1.5, -0.5, 0.5, 1.5); both exact.
+__device__ __forceinline__ _Float16 mls_level(uint32_t c, int w) {
+    return w == 3 ? (_Float16)((int)c - 4) : (_Float16)((float)c - 1.5f);
+}
+
 // The routed projection of every slot r = token * topk + k with expert ids[r]: mode 1 reads x[r / topk] and stores the
-// clamped squared ReLU (the up projection), mode 3 reads x[r] and stores wts[r] * value (the down projection); `q`
-// [E, N, K/2], `s` [E, N, K/32]. x is staged in LDS as fp16, each wave on 4 rows: 32 rows of one expert a block.
-// The first pair on an expert computes every pair on it, so a verify reads each expert once; a pair's sums do not
-// depend on the others, so a verify row is the single-row step bit for bit (#359). K <= 4096, at most 16 pairs on an
-// expert.
+// clamped squared ReLU (the up projection), mode 3 reads x[r] and stores wts[r] * value (the down projection). x is
+// staged in LDS as fp16, each wave on 4 rows: 32 rows of one expert a block. The first pair on an expert computes
+// every pair on it, so a verify reads each expert once; a pair's sums do not depend on the others, so a verify row is
+// the single-row step bit for bit (#359). K <= 4096, at most 16 pairs on an expert.
 #define NC_XS 2
-extern "C" __global__ void __launch_bounds__(256) nc_mx4_slots_h(float* out, const float* x, const int* ids,
-                                                                 const float* wts, const uint8_t* q, const uint8_t* s,
-                                                                 int R, int N, int K, int mode, float clamp, int topk) {
+template <int W>
+__device__ __forceinline__ void nc_slots_h(float* out, const float* x, const int* ids, const float* wts,
+                                           const uint8_t* q, const void* s, int R, int N, int K, int mode, float clamp,
+                                           int topk, int e_lo, int e_hi) {
     __shared__ nc_h2 xs[NC_XS][2048];
     __shared__ int pairs[16];
     __shared__ int npairs;
     const int r = blockIdx.y;
     const int ex = ids[r];
+    if (ex < e_lo || ex >= e_hi) return;
     if (threadIdx.x == 0) {
         int c = 0;
         for (int i = 0; i < R && c >= 0; ++i)
@@ -829,7 +854,7 @@ extern "C" __global__ void __launch_bounds__(256) nc_mx4_slots_h(float* out, con
     __syncthreads();
     const int cnt = npairs;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-    const size_t e = ex;
+    const size_t e = ex - e_lo, rb = NcBand<W>::row_bytes(K);
     for (int c0 = 0; c0 < cnt; c0 += NC_XS) {
         const int m = min(NC_XS, cnt - c0);
         __syncthreads();
@@ -845,23 +870,47 @@ extern "C" __global__ void __launch_bounds__(256) nc_mx4_slots_h(float* out, con
         for (int jn = 0; jn < 4; ++jn) {
             const int n = blockIdx.x * 32 + warp * 4 + jn;
             if (n >= N) break;
-            const uint8_t* qn = q + (e * N + n) * (K / 2);
-            const uint8_t* sn = s + (e * N + n) * (K / 32);
+            const uint8_t* qn = q + (e * N + n) * rb;
             float acc[NC_XS] = {};
+            // 32 weights a lane a step
             for (int g = lane; g < K / 32; g += 32) {
-                const float sc = __uint_as_float(((uint32_t)sn[g]) << 23) * 16384.f;
-                const uint4 qv = *(const uint4*)(qn + g * 16);
-                const uint32_t wq[4] = {qv.x, qv.y, qv.z, qv.w};
+                float sc;
+                nc_h2 wv[16];
+                if constexpr (W == 4) {
+                    sc = __uint_as_float(((uint32_t)((const uint8_t*)s)[(e * N + n) * (K / 32) + g]) << 23) * 16384.f;
+                    const uint4 qv = *(const uint4*)(qn + g * 16);
+                    const uint32_t wq[4] = {qv.x, qv.y, qv.z, qv.w};
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+#pragma unroll
+                        for (int k = 0; k < 4; ++k) wv[4 * i + k] = mx4_h2(wq[i], k);
+                } else {
+                    sc = __half2float(((const __half*)s)[(e * N + n) * (K / 128) + g / 4]);
+                    uint32_t wq[4] = {0, 0, 0, 0};
+                    const uint32_t* qp = (const uint32_t*)(qn + g * 4 * W);
+#pragma unroll
+                    for (int i = 0; i < W; ++i) wq[i] = qp[i];
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        uint32_t c0v, c1v;
+                        if constexpr (W == 3) {
+                            const int b0 = 6 * i, b1 = 6 * i + 3;
+                            c0v = __funnelshift_r(wq[b0 >> 5], (b0 >> 5) < 2 ? wq[(b0 >> 5) + 1] : 0u, b0 & 31) & 7u;
+                            c1v = __funnelshift_r(wq[b1 >> 5], (b1 >> 5) < 2 ? wq[(b1 >> 5) + 1] : 0u, b1 & 31) & 7u;
+                        } else {
+                            c0v = (wq[i >> 3] >> (4 * (i & 7))) & 3u;
+                            c1v = (wq[i >> 3] >> (4 * (i & 7) + 2)) & 3u;
+                        }
+                        wv[i] = nc_h2{mls_level(c0v, W), mls_level(c1v, W)};
+                    }
+                }
 #pragma unroll
                 for (int j = 0; j < NC_XS; ++j) {
                     if (j >= m) break;
                     const nc_h2* xb = xs[j] + g * 16;
                     float part = 0.f;
 #pragma unroll
-                    for (int i = 0; i < 4; ++i)
-#pragma unroll
-                        for (int k = 0; k < 4; ++k)
-                            part = __builtin_amdgcn_fdot2(mx4_h2(wq[i], k), xb[4 * i + k], part, false);
+                    for (int i = 0; i < 16; ++i) part = nc_fdot2(wv[i], xb[i], part);
                     acc[j] += part * sc;
                 }
             }
@@ -882,6 +931,138 @@ extern "C" __global__ void __launch_bounds__(256) nc_mx4_slots_h(float* out, con
         }
     }
 }
+
+#define NC_SLOTS(name, W)                                                                                            \
+    extern "C" __global__ void __launch_bounds__(256)                                                                 \
+        name(float* out, const float* x, const int* ids, const float* wts, const uint8_t* q, const void* s, int R,  \
+             int N, int K, int mode, float clamp, int topk, int e_lo, int e_hi) {                                     \
+        nc_slots_h<W>(out, x, ids, wts, q, s, R, N, K, mode, clamp, topk, e_lo, e_hi);                                \
+    }
+NC_SLOTS(nc_mx4_slots_h, 4)
+NC_SLOTS(nc_mls3_slots_h, 3)
+NC_SLOTS(nc_mls2_slots_h, 2)
+
+// Randomized Hadamard on the 128-wide blocks of the rows an MLS band reads (#382), in place: a row r is rotated when
+// its expert is at least e_from, ids[r] for rows in slot order, or when r >= offs[e_from] for rows sorted by expert
+// (ids null). Grid (K / 128, R), block 128.
+extern "C" __global__ void __launch_bounds__(128) nc_rot_rows(float* x, const int8_t* signs, int K, const int* ids,
+                                                              const int* offs, int e_from) {
+    const int r = blockIdx.y;
+    if (ids ? ids[r] < e_from : r < offs[e_from]) return;
+    __shared__ float sh[128];
+    const int i = threadIdx.x;
+    float* row = x + (size_t)r * K + blockIdx.x * 128;
+    sh[i] = row[i] * (float)signs[i];
+    __syncthreads();
+    for (int h = 1; h < 128; h <<= 1) {
+        const int j = i ^ h;
+        const float a = sh[i], b = sh[j];
+        __syncthreads();
+        sh[i] = (i & h) ? b - a : a + b;
+        __syncthreads();
+    }
+    row[i] = sh[i] * 0.08838834764831845f;
+}
+
+// The grouped MoE of a target without matrix cores (gfx90c, #382): the (token, slot) pairs sorted by expert
+// (`moe_sort` tiles of NC_GT_ROWS), one block per tile and 512 output rows, two rows a thread. The tile's activations
+// [rows, K] fp32 are staged NC_GK at a time in LDS and the expert's rows are streamed once per tile, where the
+// per-pair kernel reads them once per pair. mode 1 stores the clamped squared ReLU, mode 0 the value; rows of `out` are
+// the sorted rows. One band of experts a launch (NcBand).
+#define NC_GT_ROWS 16
+#define NC_GK 64
+#define NC_GRPT 2
+template <int W>
+__device__ __forceinline__ void nc_moe_simd(float* out, const float* xg, const uint8_t* q, const void* s,
+                                            const int* offs, const int2* tiles, const int* ntiles, int N, int K,
+                                            int mode, float clamp, int e_lo, int e_hi) {
+    const int tile = blockIdx.x;
+    if (tile >= *ntiles) return;
+    const int2 td = tiles[tile];
+    if (td.x < e_lo || td.x >= e_hi) return;
+    const int e = td.x, r0 = offs[e] + td.y, rows = min(NC_GT_ROWS, offs[e + 1] - r0);
+    if (rows <= 0) return;
+    const size_t eb = e - e_lo, rb = NcBand<W>::row_bytes(K);
+    const int n0 = blockIdx.y * (256 * NC_GRPT) + threadIdx.x * NC_GRPT;
+    __shared__ float xs[NC_GT_ROWS][NC_GK + 4];
+    float acc[NC_GRPT][NC_GT_ROWS];
+#pragma unroll
+    for (int r = 0; r < NC_GRPT; ++r)
+#pragma unroll
+        for (int a = 0; a < NC_GT_ROWS; ++a) acc[r][a] = 0.f;
+    for (int k0 = 0; k0 < K; k0 += NC_GK) {
+        __syncthreads();
+        for (int i = threadIdx.x * 4; i < NC_GT_ROWS * NC_GK; i += 256 * 4) {
+            const int a = i / NC_GK, kk = i % NC_GK, tt = min(a, rows - 1);
+            *(float4*)&xs[a][kk] = *(const float4*)(xg + (size_t)(r0 + tt) * K + k0 + kk);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int r = 0; r < NC_GRPT; ++r) {
+            const int n = min(n0 + r, N - 1);
+            const uint8_t* qn = q + (eb * N + n) * rb + (size_t)k0 * W / 8;
+            // the NC_GK weights of this step: 8 words of MXFP4, 6 of MLS3, 4 of MLS2
+            uint32_t w[8];
+            float sc[2];
+            if constexpr (W == 4) {
+                const uint4 w0 = *(const uint4*)qn, w1 = *(const uint4*)(qn + 16);
+                w[0] = w0.x, w[1] = w0.y, w[2] = w0.z, w[3] = w0.w, w[4] = w1.x, w[5] = w1.y, w[6] = w1.z, w[7] = w1.w;
+                const uint8_t* sn = (const uint8_t*)s + (eb * N + n) * (K / 32) + k0 / 32;
+                sc[0] = __uint_as_float(((uint32_t)sn[0]) << 23);
+                sc[1] = __uint_as_float(((uint32_t)sn[1]) << 23);
+            } else {
+#pragma unroll
+                for (int i = 0; i < 2 * W; i += 2) {
+                    const uint2 v = *(const uint2*)(qn + 4 * i);
+                    w[i] = v.x, w[i + 1] = v.y;
+                }
+                sc[0] = sc[1] = __half2float(((const __half*)s)[(eb * N + n) * (K / 128) + k0 / 128]);
+            }
+#pragma unroll
+            for (int kk = 0; kk < NC_GK; ++kk) {
+                float wv;
+                if constexpr (W == 4) {
+                    wv = e2m1((w[kk / 8] >> (4 * (kk % 8))) & 15) * sc[kk / 32];
+                } else if constexpr (W == 3) {
+                    const int b = 3 * kk, i = b >> 5, sh = b & 31;
+                    const uint32_t c = __funnelshift_r(w[i], i < 5 ? w[i + 1] : 0u, sh) & 7u;
+                    wv = (float)((int)c - 4) * sc[0];
+                } else {
+                    const uint32_t c = (w[kk / 16] >> (2 * (kk % 16))) & 3u;
+                    wv = ((float)c - 1.5f) * sc[0];
+                }
+#pragma unroll
+                for (int a = 0; a < NC_GT_ROWS; ++a) acc[r][a] = fmaf(xs[a][kk], wv, acc[r][a]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NC_GRPT; ++r) {
+        const int n = n0 + r;
+        if (n >= N) break;
+#pragma unroll
+        for (int a = 0; a < NC_GT_ROWS; ++a) {
+            if (a >= rows) break;
+            float v = acc[r][a];
+            if (mode == 1) {
+                const float c = clamp * tanhf(v / clamp);
+                const float rl = c > 0.f ? c : 0.f;
+                v = rl * rl;
+            }
+            out[(size_t)(r0 + a) * N + n] = v;
+        }
+    }
+}
+
+#define NC_MOE_SIMD(name, W)                                                                                         \
+    extern "C" __global__ void __launch_bounds__(256)                                                                 \
+        name(float* out, const float* xg, const uint8_t* q, const void* s, const int* offs, const int2* tiles,       \
+             const int* ntiles, int N, int K, int mode, float clamp, int e_lo, int e_hi) {                            \
+        nc_moe_simd<W>(out, xg, q, s, offs, tiles, ntiles, N, K, mode, clamp, e_lo, e_hi);                            \
+    }
+NC_MOE_SIMD(nc_moe_mx4_simd, 4)
+NC_MOE_SIMD(nc_moe_mls3_simd, 3)
+NC_MOE_SIMD(nc_moe_mls2_simd, 2)
 
 // out[t] = sum over k of slots[t * topk + k], in slot order.
 extern "C" __global__ void __launch_bounds__(256) nc_slot_sum(float* out, const float* slots, int T, int N, int topk) {

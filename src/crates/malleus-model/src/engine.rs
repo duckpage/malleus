@@ -700,7 +700,12 @@ impl Model {
     ) -> Result<Self> {
         let c = &cfg;
         let mut up = Uploader::new()?;
-        let geometry = c.nemochonk.clone().context("no nemochonk geometry")?;
+        let mut geometry = c.nemochonk.clone().context("no nemochonk geometry")?;
+        // `MALLEUS_NC_LAYERS=n`: only the first n blocks, a model that is wrong but small, to check one target's
+        // kernels against another's where the whole file does not fit (#382).
+        if let Some(n) = std::env::var("MALLEUS_NC_LAYERS").ok().and_then(|v| v.parse::<usize>().ok()) {
+            geometry.blocks.truncate(n.max(1));
+        }
         let embed = up.tensor(src, "tok_embeddings.weight", &[c.vocab, c.hidden])?;
         let lm_head = up.linear(src, "output", c.vocab, c.hidden)?;
         // With the MTP on, the drafts take their argmax on a 4-bit copy of the head, half its bytes; the verify still

@@ -1021,6 +1021,116 @@ extern "C" __global__ void __launch_bounds__(256) attention_gather_u(float* out,
 
 #endif
 
+// attention_gather_q1 / _q1s for a target without matrix cores (gfx90c, #382), built for every target so that
+// `MALLEUS_MATRIX=0` checks it on one with them: the same keys, layouts and outputs, on
+// the vector units. One block of HD threads per (query, kv head[, split]); 64 keys a tile staged in LDS, each thread
+// scores four (key, q head) pairs, the q heads' online softmax runs one thread per head, then every thread carries
+// its head dim through P V for all the q heads.
+#define GQ_KT 64
+#define GQ_MAXH 16
+template <bool PART>
+__device__ __forceinline__ void gather_q1_simd(float* out, const float* q, const _Float16* kc, const _Float16* vc,
+                                               const int* list, const int* cnt, int cache_pos0, int ctx, int nh,
+                                               int nkv, int L, int R, float scale, int split, int S, int nsplit) {
+    __shared__ float qs[GQ_MAXH][HD];
+    __shared__ _Float16 ks[GQ_KT][HD + 2];
+    __shared__ float ps[GQ_MAXH][GQ_KT];
+    __shared__ float cr[GQ_MAXH], mm[GQ_MAXH], ll[GQ_MAXH];
+    __shared__ int keys[GQ_KT];
+    const int tid = threadIdx.x, d = tid;
+    const int t = (int)blockIdx.x, kh = blockIdx.y, gs = nh / nkv;
+    for (int h = 0; h < gs; ++h) qs[h][d] = q[((size_t)t * nh + kh * gs + h) * HD + d] * scale;
+    if (tid < GQ_MAXH) mm[tid] = -INFINITY, ll[tid] = 0.f;
+    float o[GQ_MAXH];
+#pragma unroll
+    for (int h = 0; h < GQ_MAXH; ++h) o[h] = 0.f;
+    const int pos = cache_pos0 + t, tail0 = (pos + 1) / R * R;
+    const int nsel = cnt[t] * R, n = nsel + pos + 1 - tail0;
+    const int* kl = list + (size_t)t * L;
+    const int k_lo = PART ? split * S : 0, k_hi = PART ? min(n, (split + 1) * S) : n;
+    const _Float16* kbase = kc + (size_t)kh * ctx * HD;
+    for (int k0 = k_lo; k0 < k_hi; k0 += GQ_KT) {
+        if (tid < GQ_KT) {
+            const int j = k0 + tid;
+            const int key = j < k_hi ? (j < nsel ? kl[j / R] * R + j % R : (j < n ? tail0 + j - nsel : -1)) : -1;
+            keys[tid] = key >= 0 && key <= pos ? key : -1;
+        }
+        __syncthreads();
+        // K [ctx/32][HD/8][32][8]: the 8 dims of a group of one key are contiguous
+        for (int e = tid; e < GQ_KT * (HD / 8); e += HD) {
+            const int kk = e / (HD / 8), g = e % (HD / 8), key = keys[kk];
+            const int kr = key >= 0 ? key : 0;
+            const _Float16* src = kbase + (size_t)(kr / 32) * HD * 32 + (size_t)g * 256 + (size_t)(kr % 32) * 8;
+            for (int i = 0; i < 8; ++i) ks[kk][g * 8 + i] = src[i];
+        }
+        __syncthreads();
+        for (int pi = tid; pi < gs * GQ_KT; pi += HD) {
+            const int h = pi / GQ_KT, kk = pi % GQ_KT;
+            float sc = -INFINITY;
+            if (keys[kk] >= 0) {
+                sc = 0.f;
+                for (int c = 0; c < HD; ++c) sc = fmaf(qs[h][c], (float)ks[kk][c], sc);
+            }
+            ps[h][kk] = sc;
+        }
+        __syncthreads();
+        if (tid < gs) {
+            const int h = tid;
+            float mx = mm[h];
+            for (int kk = 0; kk < GQ_KT; ++kk) mx = fmaxf(mx, ps[h][kk]);
+            const float c = mx == -INFINITY ? 1.f : __expf(mm[h] - mx);
+            float sum = 0.f;
+            for (int kk = 0; kk < GQ_KT; ++kk) {
+                const float p = mx == -INFINITY || ps[h][kk] == -INFINITY ? 0.f : __expf(ps[h][kk] - mx);
+                ps[h][kk] = p;
+                sum += p;
+            }
+            ll[h] = ll[h] * c + sum;
+            mm[h] = mx;
+            cr[h] = c;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int h = 0; h < GQ_MAXH; ++h)
+            if (h < gs) o[h] *= cr[h];
+        for (int kk = 0; kk < GQ_KT; ++kk) {
+            const int key = keys[kk];
+            if (key < 0) continue;
+            const float v = (float)vc[((size_t)key * nkv + kh) * HD + d];
+#pragma unroll
+            for (int h = 0; h < GQ_MAXH; ++h)
+                if (h < gs) o[h] = fmaf(ps[h][kk], v, o[h]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int h = 0; h < GQ_MAXH; ++h) {
+        if (h >= gs) break;
+        if constexpr (PART) {
+            float* dst = out + (((size_t)t * nh + kh * gs + h) * nsplit + split) * (HD + 2);
+            if (d == 0) dst[0] = mm[h], dst[1] = ll[h];
+            dst[2 + d] = o[h];
+        } else {
+            out[((size_t)t * nh + kh * gs + h) * HD + d] = o[h] / ll[h];
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(HD) attention_gather_q1v(float* out, const float* q, const _Float16* kc,
+                                                                    const _Float16* vc, const int* list, const int* cnt,
+                                                                    int T, int cache_pos0, int ctx, int nh, int nkv,
+                                                                    int L, int R, float scale) {
+    gather_q1_simd<false>(out, q, kc, vc, list, cnt, cache_pos0, ctx, nh, nkv, L, R, scale, 0, 0, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(HD) attention_gather_q1sv(float* part, const float* q, const _Float16* kc,
+                                                                     const _Float16* vc, const int* list,
+                                                                     const int* cnt, int T, int cache_pos0, int ctx,
+                                                                     int nh, int nkv, int L, int R, float scale,
+                                                                     int S, int nsplit) {
+    gather_q1_simd<true>(part, q, kc, vc, list, cnt, cache_pos0, ctx, nh, nkv, L, R, scale, (int)blockIdx.z, S, nsplit);
+}
+
 // --------------------------------------------------------------------------------------------- microbenchmark
 // The addressing of the old `attention_split` with no math, to tell a bandwidth problem from a compute problem
 // (docs/context-degradation.md). Both read the same unique bytes; `kv_pattern` launches one block per q head
