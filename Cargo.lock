@@ -785,6 +785,7 @@ dependencies = [
  "malleus-chat",
  "malleus-convert",
  "malleus-device",
+ "malleus-embed",
  "malleus-gguf",
  "malleus-model",
  "malleus-sched",
@@ -804,6 +805,7 @@ dependencies = [
  "base64 0.22.1",
  "futures-util",
  "malleus-chat",
+ "malleus-embed",
  "malleus-sched",
  "serde",
  "serde_json",
@@ -841,6 +843,18 @@ dependencies = [
  "malleus-gguf",
  "malleus-hip",
  "rayon",
+]
+
+[[package]]
+name = "malleus-embed"
+version = "0.1.1"
+dependencies = [
+ "anyhow",
+ "half",
+ "malleus-chat",
+ "malleus-gguf",
+ "rayon",
+ "serde_json",
 ]
 
 [[package]]

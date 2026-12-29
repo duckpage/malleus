@@ -16,6 +16,7 @@ pub mod band;
 pub mod codebook;
 pub mod deepseek;
 pub mod dequant;
+pub mod embedding;
 pub mod grid;
 pub mod nemochonk;
 pub mod tekken;
@@ -1126,6 +1127,9 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
     // converter; of the generic options it reads only --prefill-int8 and --mls4-from.
     if nemochonk::is_release(model_dir) {
         return nemochonk::convert(model_dir, out, opts.prefill_int8, opts.mls4_from.as_deref(), log);
+    }
+    if embedding::is_release(model_dir) {
+        return embedding::convert(model_dir, out, log);
     }
     let st = SafeTensors::open_dir(model_dir)?;
     let mut names: Vec<String> = st.names().into_iter().map(String::from).collect();
