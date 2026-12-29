@@ -1340,7 +1340,12 @@ fn mqa(
         )?;
         gemm(model, sp, &sp.e, &sp.f, &a.ix.wq, t)?;
         // a prompt chunk scores on the matrix cores, 32 rows a block; a step or a verify, one row
-        if t >= 16 && ih == 4 && idim == 128 && std::env::var("NC_IXW").map_or(true, |v| v != "0") {
+        if model.matrix_cores()
+            && t >= 16
+            && ih == 4
+            && idim == 128
+            && std::env::var("NC_IXW").map_or(true, |v| v != "0")
+        {
             k.get("nc_ix_score_wmma").launch(
                 (n.div_ceil(256) as u32, t.div_ceil(32) as u32, 1),
                 (256, 1, 1),
