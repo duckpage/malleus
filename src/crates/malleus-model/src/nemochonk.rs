@@ -1958,7 +1958,7 @@ fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Re
 }
 
 /// The Hadamard rotation of the rows an MLS band reads, in place: `ids` gives each row's expert (slot order), or the
-/// rows are sorted by expert and `offs` says where expert `from` starts.
+/// rows are sorted by expert, in fp16, and `offs` says where expert `from` starts.
 fn rotate_rows(
     model: &Model,
     x: &DeviceBuffer,
@@ -1968,7 +1968,8 @@ fn rotate_rows(
     offs: &DeviceBuffer,
     from: usize,
 ) -> Result<()> {
-    model.k.get("nc_rot_rows").launch(
+    let name = if ids.is_some() { "nc_rot_rows" } else { "nc_rot_rows_h" };
+    model.k.get(name).launch(
         ((k / 128) as u32, rows as u32, 1),
         (128, 1, 1),
         0,
@@ -1986,7 +1987,7 @@ fn rotate_rows(
 }
 
 /// The grouped MoE without matrix cores (#382): the pairs sorted by expert in tiles of 16, the latent rows gathered
-/// in that order (into `yout`, free until the second projection writes it), both projections tile by tile with each
+/// in that order in fp16 (into `yout`, free until the second projection writes it), both projections tile by tile with each
 /// expert's weights streamed once a tile, and the weighted combine into `acc`.
 fn grouped_simd(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Result<()> {
     let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
@@ -2015,7 +2016,7 @@ fn grouped_simd(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -
         ],
     )?;
     let (hidden, y) = (&sp.hidden, &sp.yout);
-    model.k.get("moe_gather_f32").launch(
+    model.k.get("nc_gather_h").launch(
         (p as u32, 1, 1),
         (256, 1, 1),
         0,

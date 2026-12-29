@@ -945,14 +945,15 @@ NC_SLOTS(nc_mls2_slots_h, 2)
 // Randomized Hadamard on the 128-wide blocks of the rows an MLS band reads (#382), in place: a row r is rotated when
 // its expert is at least e_from, ids[r] for rows in slot order, or when r >= offs[e_from] for rows sorted by expert
 // (ids null). Grid (K / 128, R), block 128.
-extern "C" __global__ void __launch_bounds__(128) nc_rot_rows(float* x, const int8_t* signs, int K, const int* ids,
-                                                              const int* offs, int e_from) {
+template <typename E>
+__device__ __forceinline__ void nc_rot_rows_t(E* x, const int8_t* signs, int K, const int* ids, const int* offs,
+                                              int e_from) {
     const int r = blockIdx.y;
     if (ids ? ids[r] < e_from : r < offs[e_from]) return;
     __shared__ float sh[128];
     const int i = threadIdx.x;
-    float* row = x + (size_t)r * K + blockIdx.x * 128;
-    sh[i] = row[i] * (float)signs[i];
+    E* row = x + (size_t)r * K + blockIdx.x * 128;
+    sh[i] = (float)row[i] * (float)signs[i];
     __syncthreads();
     for (int h = 1; h < 128; h <<= 1) {
         const int j = i ^ h;
@@ -961,35 +962,75 @@ extern "C" __global__ void __launch_bounds__(128) nc_rot_rows(float* x, const in
         sh[i] = (i & h) ? b - a : a + b;
         __syncthreads();
     }
-    row[i] = sh[i] * 0.08838834764831845f;
+    row[i] = (E)(sh[i] * 0.08838834764831845f);
+}
+extern "C" __global__ void __launch_bounds__(128) nc_rot_rows(float* x, const int8_t* signs, int K, const int* ids,
+                                                              const int* offs, int e_from) {
+    nc_rot_rows_t(x, signs, K, ids, offs, e_from);
+}
+extern "C" __global__ void __launch_bounds__(128) nc_rot_rows_h(_Float16* x, const int8_t* signs, int K, const int* ids,
+                                                                const int* offs, int e_from) {
+    nc_rot_rows_t(x, signs, K, ids, offs, e_from);
+}
+
+// The (token, slot) pairs by their sorted position in fp16: xg[r] = x[perm[r] / slots], as `moe_gather_f32`.
+extern "C" __global__ void __launch_bounds__(256) nc_gather_h(_Float16* xg, const float* x, const int* perm, int slots,
+                                                              int P, int K) {
+    const int r = blockIdx.x, t = perm[r] / slots;
+    for (int k = threadIdx.x; k < K; k += 256) xg[(size_t)r * K + k] = (_Float16)x[(size_t)t * K + k];
 }
 
 // The grouped MoE of a target without matrix cores (gfx90c, #382): the (token, slot) pairs sorted by expert
-// (`moe_sort` tiles of NC_GT_ROWS), one block per tile and 512 output rows, two rows a thread. Every lane multiplies
-// the same activations, so they come through the scalar cache into SGPRs: no LDS, no barrier, and few enough VGPRs
-// for several waves a SIMD to hide the weight reads. mode 1 stores the clamped squared ReLU, mode 0 the value; rows
-// of `out` are the sorted rows. One band of experts a launch (NcBand).
+// (`moe_sort` tiles of NC_GT_ROWS), one block per tile and 512 output rows, two rows a thread, both in one packed
+// fp16 FMA. Every lane multiplies the same activations [rows, K] fp16, so they come through the scalar cache into
+// SGPRs: no LDS, no barrier, and few enough VGPRs for several waves a SIMD to hide the weight reads. The levels are
+// exact in fp16; NC_GK products (32 of MXFP4, a scale's worth) are summed in fp16, then scaled and added in fp32.
+// mode 1 stores the clamped squared ReLU in fp16, mode 0 the fp32 value; rows of `out` are the sorted rows. One band
+// of experts a launch (NcBand).
 #define NC_GT_ROWS 16
 #define NC_GK 64
-#define NC_GRPT 2
-typedef float nc_f4s __attribute__((ext_vector_type(4)));
-typedef const __attribute__((address_space(4))) nc_f4s* nc_sptr;  // constant space: a uniform read is an s_load
+typedef _Float16 nc_p2 __attribute__((ext_vector_type(2)));
+typedef _Float16 nc_p8 __attribute__((ext_vector_type(8)));
+typedef const __attribute__((address_space(4))) nc_p8* nc_sptr;  // constant space: a uniform read is an s_load
+
+// Level kk of two rows as a fp16 pair. Every level of the three formats has a zero low byte in fp16, so the high
+// bytes come out of one byte permute over an eight-entry table.
+template <int W>
+__device__ __forceinline__ nc_p2 nc_level2(const uint32_t* wa, const uint32_t* wb, int kk) {
+    uint32_t a, b, lo, hi = 0u, sign = 0u;
+    if constexpr (W == 4) {
+        a = (wa[kk / 8] >> (4 * (kk % 8))) & 15u, b = (wb[kk / 8] >> (4 * (kk % 8))) & 15u;
+        lo = 0x3E3C3800u, hi = 0x46444240u;
+    } else if constexpr (W == 3) {
+        const int bit = 3 * kk, i = bit >> 5, sh = bit & 31;
+        a = __funnelshift_r(wa[i], i < 5 ? wa[i + 1] : 0u, sh) & 7u;
+        b = __funnelshift_r(wb[i], i < 5 ? wb[i + 1] : 0u, sh) & 7u;
+        lo = 0xBCC0C2C4u, hi = 0x42403C00u;
+    } else {
+        a = (wa[kk / 16] >> (2 * (kk % 16))) & 3u, b = (wb[kk / 16] >> (2 * (kk % 16))) & 3u;
+        lo = 0x3E38B8BEu;
+    }
+    uint32_t c = a | (b << 16);
+    if constexpr (W == 4) sign = (c & 0x00080008u) << 12, c &= 0x00070007u;
+    const uint32_t v = __builtin_amdgcn_perm(hi, lo, (c << 8) | 0x000C000Cu) | sign;
+    return __builtin_bit_cast(nc_p2, v);
+}
+
 template <int W, int R>
-__device__ __forceinline__ void nc_moe_rows(float* out, const float* xg, const uint8_t* q, const void* s, size_t eb,
+__device__ __forceinline__ void nc_moe_rows(float* out, const _Float16* xg, const uint8_t* q, const void* s, size_t eb,
                                             int r0, int rows, int N, int K, int mode, float clamp) {
+    constexpr int KS = W == 4 ? 32 : NC_GK;  // products a partial sum
     const size_t rb = NcBand<W>::row_bytes(K);
-    const int n0 = blockIdx.y * (256 * NC_GRPT) + threadIdx.x * NC_GRPT;
-    float acc[NC_GRPT][R];
+    const int n0 = blockIdx.y * 512 + threadIdx.x * 2;
+    float acc[2][R];
 #pragma unroll
-    for (int r = 0; r < NC_GRPT; ++r)
-#pragma unroll
-        for (int a = 0; a < R; ++a) acc[r][a] = 0.f;
+    for (int a = 0; a < R; ++a) acc[0][a] = acc[1][a] = 0.f;
     for (int k0 = 0; k0 < K; k0 += NC_GK) {
         // the NC_GK weights of this step: 8 words of MXFP4, 6 of MLS3, 4 of MLS2
-        uint32_t w[NC_GRPT][8];
-        float sc[NC_GRPT][2];
+        uint32_t w[2][8];
+        float sc[2][2];
 #pragma unroll
-        for (int r = 0; r < NC_GRPT; ++r) {
+        for (int r = 0; r < 2; ++r) {
             const int n = min(n0 + r, N - 1);
             const uint8_t* qn = q + (eb * N + n) * rb + (size_t)k0 * W / 8;
             if constexpr (W == 4) {
@@ -1009,59 +1050,59 @@ __device__ __forceinline__ void nc_moe_rows(float* out, const float* xg, const u
             }
         }
 #pragma unroll
-        for (int k4 = 0; k4 < NC_GK; k4 += 4) {
-            nc_f4s x[R];
-            // The empty asms keep the reads of a step after the FMAs of the one before, and the addresses a chain:
-            // hoisted together they do not fit the SGPRs and spill.
-            const char* p = (const char*)(xg + (size_t)r0 * K + k0 + k4);
-            __asm__ volatile("" : "+s"(p), "+v"(acc[0][0]));
+        for (int ks = 0; ks < NC_GK; ks += KS) {
+            nc_p2 h[R];
 #pragma unroll
-            for (int a = 0; a < R; ++a) {
-                x[a] = *(nc_sptr)p;
-                p += a < rows - 1 ? (size_t)K * 4 : 0;
-                __asm__("" : "+s"(p));
+            for (int a = 0; a < R; ++a) h[a] = (nc_p2)(_Float16)0;
+#pragma unroll
+            for (int k8 = ks; k8 < ks + KS; k8 += 8) {
+                nc_p8 x[R];
+                // The empty asms keep the reads of a step after the FMAs of the one before, and the addresses a
+                // chain: hoisted together they do not fit the SGPRs and spill.
+                const char* p = (const char*)(xg + (size_t)r0 * K + k0 + k8);
+                __asm__ volatile("" : "+s"(p), "+v"(h[0]));
+#pragma unroll
+                for (int a = 0; a < R; ++a) {
+                    x[a] = *(nc_sptr)p;
+                    p += a < rows - 1 ? (size_t)K * 2 : 0;
+                    __asm__("" : "+s"(p));
+                }
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const nc_p2 wv = nc_level2<W>(w[0], w[1], k8 + j);
+#pragma unroll
+                    for (int a = 0; a < R; ++a) h[a] = (nc_p2)x[a][j] * wv + h[a];
+                }
             }
 #pragma unroll
-            for (int kk = k4; kk < k4 + 4; ++kk) {
-#pragma unroll
-                for (int r = 0; r < NC_GRPT; ++r) {
-                    float wv;
-                    if constexpr (W == 4) {
-                        wv = e2m1((w[r][kk / 8] >> (4 * (kk % 8))) & 15) * sc[r][kk / 32];
-                    } else if constexpr (W == 3) {
-                        const int b = 3 * kk, i = b >> 5, sh = b & 31;
-                        const uint32_t c = __funnelshift_r(w[r][i], i < 5 ? w[r][i + 1] : 0u, sh) & 7u;
-                        wv = (float)((int)c - 4) * sc[r][0];
-                    } else {
-                        const uint32_t c = (w[r][kk / 16] >> (2 * (kk % 16))) & 3u;
-                        wv = ((float)c - 1.5f) * sc[r][0];
-                    }
-#pragma unroll
-                    for (int a = 0; a < R; ++a) acc[r][a] = fmaf(x[a][kk - k4], wv, acc[r][a]);
-                }
+            for (int a = 0; a < R; ++a) {
+                acc[0][a] = fmaf((float)h[a].x, sc[0][ks / 32], acc[0][a]);
+                acc[1][a] = fmaf((float)h[a].y, sc[1][ks / 32], acc[1][a]);
             }
         }
     }
 #pragma unroll
-    for (int r = 0; r < NC_GRPT; ++r) {
+    for (int r = 0; r < 2; ++r) {
         const int n = n0 + r;
         if (n >= N) break;
 #pragma unroll
         for (int a = 0; a < R; ++a) {
             if (a >= rows) break;
-            float v = acc[r][a];
+            const size_t i = (size_t)(r0 + a) * N + n;
+            const float v = acc[r][a];
             if (mode == 1) {
                 const float c = clamp * tanhf(v / clamp);
                 const float rl = c > 0.f ? c : 0.f;
-                v = rl * rl;
+                ((_Float16*)out)[i] = (_Float16)(rl * rl);
+            } else {
+                out[i] = v;
             }
-            out[(size_t)(r0 + a) * N + n] = v;
         }
     }
 }
 
 template <int W>
-__device__ __forceinline__ void nc_moe_simd(float* out, const float* xg, const uint8_t* q, const void* s,
+__device__ __forceinline__ void nc_moe_simd(float* out, const _Float16* xg, const uint8_t* q, const void* s,
                                             const int* offs, const int2* tiles, const int* ntiles, int N, int K,
                                             int mode, float clamp, int e_lo, int e_hi) {
     typedef const __attribute__((address_space(4))) int* sint;
@@ -1082,7 +1123,7 @@ __device__ __forceinline__ void nc_moe_simd(float* out, const float* xg, const u
 
 #define NC_MOE_SIMD(name, W)                                                                                         \
     extern "C" __global__ void __launch_bounds__(256)                                                                 \
-        name(float* out, const float* xg, const uint8_t* q, const void* s, const int* offs, const int2* tiles,       \
+        name(float* out, const _Float16* xg, const uint8_t* q, const void* s, const int* offs, const int2* tiles,       \
              const int* ntiles, int N, int K, int mode, float clamp, int e_lo, int e_hi) {                            \
         nc_moe_simd<W>(out, xg, q, s, offs, tiles, ntiles, N, K, mode, clamp, e_lo, e_hi);                            \
     }

@@ -135,6 +135,8 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "nc_mls3_slots_h",
             "nc_mls2_slots_h",
             "nc_rot_rows",
+            "nc_rot_rows_h",
+            "nc_gather_h",
             "nc_slot_sum",
             "nc_ix_prep",
             "nc_ix_key",
