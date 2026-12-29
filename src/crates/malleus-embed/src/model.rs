@@ -1,12 +1,13 @@
 //! The Qwen3 decoder as an embedding model: a dense stack, causal attention, the last token's hidden state.
 
 use anyhow::{Context, Result, ensure};
-use half::bf16;
+use half::{bf16, f16};
+use malleus_gguf::quant::{BLOCK, HADAMARD_SEED, dequant_int4, hadamard_signs, rotate_row, unrotate_row};
 use malleus_gguf::{DType, TensorSource};
 use rayon::prelude::*;
 use serde_json::Value;
 
-use crate::gemm::{Isa, Packed};
+use crate::gemm::{Isa, Packed, Packed4};
 
 /// Query rows of one attention task: the scores of a block are held at once, so this bounds the memory.
 const ATTN_ROWS: usize = 48;
@@ -64,24 +65,101 @@ impl Config {
     }
 }
 
+/// A weight matrix as its file holds it.
+enum Linear {
+    Bf16(Packed<bf16>),
+    Mls4(Packed4),
+}
+
+impl Linear {
+    fn load(src: &dyn TensorSource, isa: Isa, name: &str, m: usize, k: usize) -> Result<Self> {
+        if src.info(name).is_some_and(|i| i.dtype == DType::Mls4) {
+            let (codes, scales) = mls4(src, name, m, k)?;
+            return Ok(Linear::Mls4(Packed4::new(isa, m, k, &codes, &scales)));
+        }
+        let w = tensor(src, name, &[m, k])?;
+        Ok(Linear::Bf16(Packed::new(isa, m, k, |j, p| w[j * k + p])))
+    }
+
+    fn mul(&self, x: &[f32], n: usize) -> Vec<f32> {
+        match self {
+            Linear::Bf16(w) => w.mul(x, n),
+            Linear::Mls4(w) => {
+                let signs = hadamard_signs(HADAMARD_SEED);
+                let mut x = x.to_vec();
+                x.par_chunks_mut(w.k)
+                    .with_min_len(8)
+                    .for_each(|row| rotate_row(row, &signs));
+                w.mul(&x, n)
+            }
+        }
+    }
+}
+
+/// The token embeddings, one row read per token.
+enum Table {
+    Bf16(Vec<bf16>),
+    Mls4 { codes: Vec<u8>, scales: Vec<f32> },
+}
+
+impl Table {
+    fn row(&self, t: usize, out: &mut [f32]) {
+        let d = out.len();
+        match self {
+            Table::Bf16(w) => {
+                for (o, v) in out.iter_mut().zip(&w[t * d..][..d]) {
+                    *o = v.to_f32();
+                }
+            }
+            Table::Mls4 { codes, scales } => {
+                let codes = codes[t * d / 2..][..d / 2].chunks_exact(BLOCK / 2);
+                let scales = &scales[t * d / BLOCK..][..d / BLOCK];
+                for ((o, c), s) in out.chunks_exact_mut(BLOCK).zip(codes).zip(scales) {
+                    dequant_int4(c, *s, o);
+                }
+                unrotate_row(out, &hadamard_signs(HADAMARD_SEED));
+            }
+        }
+    }
+}
+
+/// Codes and scales of an MLS4 tensor.
+fn mls4(src: &dyn TensorSource, name: &str, m: usize, k: usize) -> Result<(Vec<u8>, Vec<f32>)> {
+    let sc = format!("{name}.scales");
+    let shape = |n: &str| src.info(n).map(|i| i.shape.clone()).unwrap_or_default();
+    ensure!(
+        k.is_multiple_of(BLOCK) && shape(name) == [m, k] && shape(&sc) == [m, k / BLOCK],
+        "{name}: {:?} with scales {:?}, expected [{m}, {k}]",
+        shape(name),
+        shape(&sc)
+    );
+    let scales = src.read_all(&sc)?;
+    let scales = scales
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| f16::from_le_bytes(*b).to_f32());
+    Ok((src.read_all(name)?, scales.collect()))
+}
+
 struct Layer {
     input_norm: Vec<f32>,
     post_norm: Vec<f32>,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
-    q: Packed<bf16>,
-    k: Packed<bf16>,
-    v: Packed<bf16>,
-    o: Packed<bf16>,
-    gate: Packed<bf16>,
-    up: Packed<bf16>,
-    down: Packed<bf16>,
+    q: Linear,
+    k: Linear,
+    v: Linear,
+    o: Linear,
+    gate: Linear,
+    up: Linear,
+    down: Linear,
 }
 
 pub struct Model {
     pub cfg: Config,
     isa: Isa,
-    embed: Vec<bf16>,
+    embed: Table,
     layers: Vec<Layer>,
     norm: Vec<f32>,
     inv_freq: Vec<f64>,
@@ -114,10 +192,7 @@ impl Model {
         let vec = |name: &str, n: usize| -> Result<Vec<f32>> {
             Ok(tensor(src, name, &[n])?.into_iter().map(bf16::to_f32).collect())
         };
-        let lin = |name: &str, m: usize, k: usize| -> Result<Packed<bf16>> {
-            let w = tensor(src, name, &[m, k])?;
-            Ok(Packed::new(isa, m, k, |j, p| w[j * k + p]))
-        };
+        let lin = |name: &str, m: usize, k: usize| Linear::load(src, isa, name, m, k);
         let (qd, kd) = (c.heads * c.head_dim, c.kv_heads * c.head_dim);
         let layers = (0..c.layers)
             .map(|i| {
@@ -137,9 +212,16 @@ impl Model {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let name = "embed_tokens.weight";
+        let embed = if src.info(name).is_some_and(|i| i.dtype == DType::Mls4) {
+            let (codes, scales) = mls4(src, name, c.vocab, c.hidden)?;
+            Table::Mls4 { codes, scales }
+        } else {
+            Table::Bf16(tensor(src, name, &[c.vocab, c.hidden])?)
+        };
         Ok(Model {
             isa,
-            embed: tensor(src, "embed_tokens.weight", &[c.vocab, c.hidden])?,
+            embed,
             norm: vec("norm.weight", c.hidden)?,
             inv_freq: (0..c.head_dim / 2)
                 .map(|i| c.theta.powf(-((2 * i) as f64) / c.head_dim as f64))
@@ -155,12 +237,14 @@ impl Model {
         ensure!(!tokens.is_empty(), "an empty input");
         ensure!(tokens.len() <= c.max_positions, "input past the model's context");
         let n = tokens.len();
-        let mut x = Vec::with_capacity(n * c.hidden);
-        for &t in tokens {
-            let t = t as usize;
-            ensure!(t < c.vocab, "token id {t} is outside the vocabulary");
-            x.extend(self.embed[t * c.hidden..][..c.hidden].iter().map(|v| v.to_f32()));
+        if let Some(t) = tokens.iter().find(|&&t| t as usize >= c.vocab) {
+            anyhow::bail!("token id {t} is outside the vocabulary");
         }
+        let mut x = vec![0f32; n * c.hidden];
+        x.par_chunks_mut(c.hidden)
+            .with_min_len(16)
+            .zip(tokens)
+            .for_each(|(row, &t)| self.embed.row(t as usize, row));
         let rope: Vec<(f32, f32)> = (0..n)
             .flat_map(|p| {
                 self.inv_freq.iter().map(move |f| {

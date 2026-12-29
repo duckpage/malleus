@@ -242,6 +242,9 @@ enum Cmd {
         /// Also store the hyper-connection mixing as MLS4 for decode, keeping the MLS8 copy for prefill
         #[arg(long)]
         hc_mls4: bool,
+        /// Embedding models: keep the bf16 weights instead of quantizing them to MLS4
+        #[arg(long)]
+        embedding_bf16: bool,
     },
     /// Validate a safetensors checkpoint against the tensor map of its family, name by name: prints the geometry,
     /// the byte inventory and every tensor that is missing, extra or has the wrong shape or dtype (issue #83)
@@ -5066,6 +5069,7 @@ fn main() -> Result<()> {
             expert_mls2,
             mls2_down,
             hc_mls4,
+            embedding_bf16,
         } => {
             let mls3_layers = match expert_mls3.as_str() {
                 "family" => malleus_convert::Mls3Layers::Family,
@@ -5104,6 +5108,7 @@ fn main() -> Result<()> {
                 mls2_layers,
                 mls2_down,
                 hc_mls4,
+                embedding_bf16,
             };
             if out.extension().and_then(|e| e.to_str()) != Some(malleus_gguf::gguf::EXTENSION) {
                 eprintln!(
