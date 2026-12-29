@@ -39,6 +39,7 @@ work in progress, not a download.
 | [DeepSeek-V4.1-flash](deepseek-v41-flash.draft.md) | `deepseek-v41-flash-mls2.malleus` + `deepseek-v41-flash-engram.malleus` | 162.5 + 99.8 GB | host CPU, 128 GB | MLS2 + RowI4 |
 | [Ling-3.0-flash](ling3-flash.draft.md) | — | — | unmeasured | MLS4 + MLS3 experts |
 | [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b.draft.md) | `muse-glimmer-1.5-30b-text-mls4.malleus` | 19.3 GB | gfx1150 (measured); gfx1151, gfx90c, CPU not measured | MLS4, text decoder only |
+| [Qwen3-Embedding-0.6B](qwen3-embedding-0.6b.draft.md), text embeddings | `qwen3-embedding-0.6b-mls4.malleus` | 0.32 GB | the CPU, beside any GPU model | MLS4 RTN |
 
 A variant documented inside a published page says whether it is published: Flash-Next's MLS2 file is not, and the page
 says so. The Qwen3.6 file holds both copies under a `-mls4` name (`malleus slim` rewrites
