@@ -703,7 +703,10 @@ impl Model {
         let mut geometry = c.nemochonk.clone().context("no nemochonk geometry")?;
         // `MALLEUS_NC_LAYERS=n`: only the first n blocks, a model that is wrong but small, to check one target's
         // kernels against another's where the whole file does not fit (#382).
-        if let Some(n) = std::env::var("MALLEUS_NC_LAYERS").ok().and_then(|v| v.parse::<usize>().ok()) {
+        if let Some(n) = std::env::var("MALLEUS_NC_LAYERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
             geometry.blocks.truncate(n.max(1));
         }
         let embed = up.tensor(src, "tok_embeddings.weight", &[c.vocab, c.hidden])?;
@@ -1810,9 +1813,10 @@ impl Model {
             self.k.get(name).launch(grid, (256, 1, 1), 0, s, &args)?;
             return Ok(());
         }
-        // Without matrix cores, above a tile the tiled SIMD GEMM (kernels/simd.hip): a block of 64 tokens shares one
-        // read of each weight tile, and four N tiles share one staging of the activations.
-        if !self.matrix_cores() && t > 32 && w.k.is_multiple_of(64) {
+        // Without matrix cores, above the verify's GEMVs the tiled SIMD GEMM (kernels/simd.hip): a block of 64 tokens
+        // shares one read of each weight tile. A partial tile still beats the untiled GEMM: 27 rows of MLS8 took 39 ms
+        // there on gfx90c, 2.7 s for the lm_head (#382).
+        if !self.matrix_cores() && t > GEMV_MAX_T && w.k.is_multiple_of(64) {
             let simd = match (&w.w, &w.prefill) {
                 (_, Some((q, sc))) => Some(("gemm_simd_mls8", q, sc)),
                 (Weights::Mls4 { q, sc }, None) => Some(("gemm_simd_mls4", q, sc)),

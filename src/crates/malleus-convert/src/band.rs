@@ -170,7 +170,10 @@ pub fn band(
             });
             continue;
         }
-        let stack = fam.stacks.into_iter().position(|s| name == format!("{base}.experts.{s}"));
+        let stack = fam
+            .stacks
+            .into_iter()
+            .position(|s| name == format!("{base}.experts.{s}"));
         if name.starts_with(&format!("{base}.experts.")) && name.ends_with(".scales") {
             // Written with their stack below.
             before += t.size as i64;

@@ -556,7 +556,10 @@ fn load_experts(src: &dyn TensorSource, up: &mut Uploader, p: &str, g: &Geometry
             "{p}: the expert bands cover {lo} of {e} experts"
         );
         for proj in 0..2 {
-            let bits: Vec<usize> = bands.iter().map(|b| if proj == 0 { b.w1.bits } else { b.w2.bits }).collect();
+            let bits: Vec<usize> = bands
+                .iter()
+                .map(|b| if proj == 0 { b.w1.bits } else { b.w2.bits })
+                .collect();
             ensure!(
                 bits.windows(2).all(|w| w[0] == 4 || w[1] < 4),
                 "{p}: a 4-bit band after a 3- or 2-bit one ({bits:?}); the rotated rows must be the last experts"
@@ -1897,30 +1900,31 @@ fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Re
     let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
     let (hidden, slots) = (&sp.hidden, &sp.yout);
     let rows = 32;
-    let launch = |b: &ExpertBand, w: &BandStack, out: &DeviceBuffer, x: &DeviceBuffer, n: usize, k: usize, mode: i32| {
-        model.k.get(w.kernels().0).launch(
-            (n.div_ceil(rows) as u32, r as u32, 1),
-            (256, 1, 1),
-            0,
-            st,
-            &[
-                out.into(),
-                x.into(),
-                ids.into(),
-                wts.into(),
-                (&w.q).into(),
-                (&w.s).into(),
-                r.into(),
-                n.into(),
-                k.into(),
-                mode.into(),
-                g.clamp.into(),
-                topk.into(),
-                b.lo.into(),
-                b.hi.into(),
-            ],
-        )
-    };
+    let launch =
+        |b: &ExpertBand, w: &BandStack, out: &DeviceBuffer, x: &DeviceBuffer, n: usize, k: usize, mode: i32| {
+            model.k.get(w.kernels().0).launch(
+                (n.div_ceil(rows) as u32, r as u32, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    out.into(),
+                    x.into(),
+                    ids.into(),
+                    wts.into(),
+                    (&w.q).into(),
+                    (&w.s).into(),
+                    r.into(),
+                    n.into(),
+                    k.into(),
+                    mode.into(),
+                    g.clamp.into(),
+                    topk.into(),
+                    b.lo.into(),
+                    b.hi.into(),
+                ],
+            )
+        };
     if m.rotated_from(0).is_some() {
         model.k.get("hadamard128").launch(
             ((t * l / 128) as u32, 1, 1),
@@ -2015,29 +2019,30 @@ fn grouped_simd(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -
     )?;
     // at most one partial tile an expert on top of the full ones
     let nt = p / bt + e;
-    let launch = |w: &BandStack, b: &ExpertBand, out: &DeviceBuffer, x: &DeviceBuffer, n: usize, k: usize, mode: i32| {
-        model.k.get(w.kernels().1).launch(
-            (nt as u32, n.div_ceil(512) as u32, 1),
-            (256, 1, 1),
-            0,
-            st,
-            &[
-                out.into(),
-                x.into(),
-                (&w.q).into(),
-                (&w.s).into(),
-                offs.into(),
-                tiles.into(),
-                ntiles.into(),
-                n.into(),
-                k.into(),
-                mode.into(),
-                g.clamp.into(),
-                b.lo.into(),
-                b.hi.into(),
-            ],
-        )
-    };
+    let launch =
+        |w: &BandStack, b: &ExpertBand, out: &DeviceBuffer, x: &DeviceBuffer, n: usize, k: usize, mode: i32| {
+            model.k.get(w.kernels().1).launch(
+                (nt as u32, n.div_ceil(512) as u32, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    out.into(),
+                    x.into(),
+                    (&w.q).into(),
+                    (&w.s).into(),
+                    offs.into(),
+                    tiles.into(),
+                    ntiles.into(),
+                    n.into(),
+                    k.into(),
+                    mode.into(),
+                    g.clamp.into(),
+                    b.lo.into(),
+                    b.hi.into(),
+                ],
+            )
+        };
     if let Some(from) = m.rotated_from(0) {
         rotate_rows(model, y, l, p, None, offs, from)?;
     }
@@ -2129,43 +2134,38 @@ fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Res
         ],
     )?;
     // the full 64-row tiles, then each expert's remainder on 32-row tiles
-    let gemm = |out: &DeviceBuffer,
-                x: &DeviceBuffer,
-                xs: &DeviceBuffer,
-                w: &BandStack,
-                n: usize,
-                k: usize|
-     -> Result<()> {
-        for (name, tl, cnt, nt) in [
-            ("moe_mx4a8", tiles.addr(), ntiles.addr(), p / bm),
-            (
-                "moe_mx4a8_m32",
-                tiles.addr() + 8 * off2 as u64,
-                ntiles.addr() + 4,
-                2 * e,
-            ),
-        ] {
-            model.k.get(name).launch(
-                ((nt * n.div_ceil(128)).max(1) as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                st,
-                &[
-                    out.into(),
-                    x.into(),
-                    xs.into(),
-                    (&w.q).into(),
-                    (&w.s).into(),
-                    offs.into(),
-                    Arg::U64(tl),
-                    Arg::U64(cnt),
-                    n.into(),
-                    k.into(),
-                ],
-            )?;
-        }
-        Ok(())
-    };
+    let gemm =
+        |out: &DeviceBuffer, x: &DeviceBuffer, xs: &DeviceBuffer, w: &BandStack, n: usize, k: usize| -> Result<()> {
+            for (name, tl, cnt, nt) in [
+                ("moe_mx4a8", tiles.addr(), ntiles.addr(), p / bm),
+                (
+                    "moe_mx4a8_m32",
+                    tiles.addr() + 8 * off2 as u64,
+                    ntiles.addr() + 4,
+                    2 * e,
+                ),
+            ] {
+                model.k.get(name).launch(
+                    ((nt * n.div_ceil(128)).max(1) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        out.into(),
+                        x.into(),
+                        xs.into(),
+                        (&w.q).into(),
+                        (&w.s).into(),
+                        offs.into(),
+                        Arg::U64(tl),
+                        Arg::U64(cnt),
+                        n.into(),
+                        k.into(),
+                    ],
+                )?;
+            }
+            Ok(())
+        };
     let (hidden, hh, y) = (&sp.hidden, &sp.hh, &sp.yout);
     gemm(hidden, xg, xgs, &m.bands[0].w1, eh, l)?;
     // the second projection reads the hidden rows in fp16: int8 per 128-group cannot carry the squared ReLU

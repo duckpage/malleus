@@ -62,9 +62,8 @@ struct StageMls8 {
     }
 };
 
-// BT is the token tile and TM = BT / 16 keeps the 256 threads laid out as 16 token groups x 16 row groups. Below a
-// tile the per-token GEMV is the better deal (each weight is used once per token there, and nothing is wasted on a
-// partial tile), so the selector sends only t > 32 here.
+// BT is the token tile and TM = BT / 16 keeps the 256 threads laid out as 16 token groups x 16 row groups. The
+// selector sends t > GEMV_MAX_T here: a partial tile wastes lanes but reads each weight once (#382).
 // One tile: rows [row0, row0 + rows) of x and of out (the same row space), columns [n0, n0 + BN) of out, all K.
 // `rows` <= BT; the rows of the tile past it repeat the last valid one (their outputs are not stored) so nothing is
 // ever read past the end of the activation matrix.
