@@ -303,7 +303,7 @@ fn tile4<const MR: usize, const NR: usize, const HALF: usize, const FMA: bool>(
     cols: usize,
 ) {
     let mut sum = [[0f32; NR]; MR];
-    let groups = codes.as_chunks::<HALF>().0.chunks_exact(BLOCK);
+    let groups = codes.as_chunks::<HALF>().0.as_chunks::<BLOCK>().0.iter();
     for (g, (codes, scale)) in groups.zip(scales.as_chunks::<NR>().0).enumerate() {
         let rows: [&[f32]; MR] = std::array::from_fn(|r| &x[r * k + g * BLOCK..][..BLOCK]);
         let mut acc = [[0f32; NR]; MR];

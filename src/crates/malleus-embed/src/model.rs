@@ -112,9 +112,9 @@ impl Table {
                 }
             }
             Table::Mls4 { codes, scales } => {
-                let codes = codes[t * d / 2..][..d / 2].chunks_exact(BLOCK / 2);
+                let codes = codes[t * d / 2..][..d / 2].as_chunks::<{ BLOCK / 2 }>().0;
                 let scales = &scales[t * d / BLOCK..][..d / BLOCK];
-                for ((o, c), s) in out.chunks_exact_mut(BLOCK).zip(codes).zip(scales) {
+                for ((o, c), s) in out.as_chunks_mut::<BLOCK>().0.iter_mut().zip(codes).zip(scales) {
                     dequant_int4(c, *s, o);
                 }
                 unrotate_row(out, &hadamard_signs(HADAMARD_SEED));
