@@ -1288,7 +1288,7 @@ const GEMM_ROWS: usize = 16;
 /// Tokens a pass over a block of rows reads: their activations stay in L1/L2 while the rows go past.
 const GEMM_TOKENS: usize = 32;
 
-/// `void gemm_mls4` / `gemm_simd_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N,
+/// `void gemm_mls4(float* out, const float* xr, const uint8_t* q, const __half* sc, int T, int N,
 /// int K, int accumulate)`: out [T, N] (+)= xr [T, K] (rotated) by the MLS4 rows, as [`super::gemv_mls4`] but with
 /// every row read once for all T tokens.
 pub(super) fn gemm_mls4(a: &mut Args) -> Result<()> {
@@ -1544,7 +1544,7 @@ pub(super) fn moe_combine(a: &mut Args) -> Result<()> {
     Ok(())
 }
 
-/// `void gemm_mls8` / `gemm_simd_mls8(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N,
+/// `void gemm_mls8(float* out, const float* xr, const int8_t* q, const float* sc, int T, int N,
 /// int K, int accumulate)`: out [T, N] (+)= sc[n] * sum_k q[n, k] * xr[t, k], in f32 as the GPU's SIMD GEMM (the MLS8
 /// prefill copy is there for prompt quality). Each token keeps the sum of `gemv_mls8`, in ascending k with the
 /// product and the sum rounded apart, so the result is that kernel's bit for bit: the lanes run over eight tokens and

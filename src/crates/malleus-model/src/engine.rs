@@ -1817,22 +1817,32 @@ impl Model {
         // shares one read of each weight tile. A partial tile still beats the untiled GEMM: 27 rows of MLS8 took 39 ms
         // there on gfx90c, 2.7 s for the lm_head (#382).
         if !self.matrix_cores() && t > GEMV_MAX_T && w.k.is_multiple_of(64) {
+            // the CPU backend runs the GEMV arithmetic on the fp32 rotation instead
+            let cpu = self.k.arch == "cpu";
+            let (n8, n4) = if cpu {
+                ("gemm_mls8", "gemm_mls4")
+            } else {
+                ("gemm_simd_mls8", "gemm_simd_mls4")
+            };
             let simd = match (&w.w, &w.prefill) {
-                (_, Some((q, sc))) => Some(("gemm_simd_mls8", q, sc)),
-                (Weights::Mls4 { q, sc }, None) => Some(("gemm_simd_mls4", q, sc)),
-                (Weights::Mls8 { q, sc }, None) => Some(("gemm_simd_mls8", q, sc)),
+                (_, Some((q, sc))) => Some((n8, q, sc)),
+                (Weights::Mls4 { q, sc }, None) => Some((n4, q, sc)),
+                (Weights::Mls8 { q, sc }, None) => Some((n8, q, sc)),
                 _ => None,
             };
             if let Some((name, q, sc)) = simd {
-                let rot = [xr.into(), x.into(), (&self.signs).into(), w.k.into()];
-                self.k
-                    .get("hadamard128")
-                    .launch((chunks, 1, 1), (128, 1, 1), 0, s, &rot)?;
-                // SGEMM_BN * SGEMM_NB rows and 64 tokens a block, as in kernels/simd.hip.
-                let grid = (w.n.div_ceil(48 * 4) as u32, t.div_ceil(64) as u32, 1);
+                let (rotate, xrot) = if cpu {
+                    ("hadamard128", xr)
+                } else {
+                    ("hadamard128_simd", xh)
+                };
+                let rot = [xrot.into(), x.into(), (&self.signs).into(), w.k.into()];
+                self.k.get(rotate).launch((chunks, 1, 1), (128, 1, 1), 0, s, &rot)?;
+                // SGEMM_N rows and SGEMM_T tokens a block, as in kernels/simd.hip.
+                let grid = (w.n.div_ceil(128) as u32, t.div_ceil(64) as u32, 1);
                 let args = [
                     out.into(),
-                    xr.into(),
+                    xrot.into(),
                     q.into(),
                     sc.into(),
                     t.into(),

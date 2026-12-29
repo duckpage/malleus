@@ -335,7 +335,13 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
     ),
     (
         "simd",
-        &["gemm_simd_mls4", "gemm_simd_mls8", "moe_gather_f32", "moe_gemm_expert"],
+        &[
+            "hadamard128_simd",
+            "gemm_simd_mls4",
+            "gemm_simd_mls8",
+            "moe_gather_f32",
+            "moe_gemm_expert",
+        ],
     ),
     (
         "mls3",
