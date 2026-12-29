@@ -5026,7 +5026,7 @@ fn main() -> Result<()> {
             ctx,
             default_thinking,
             max_tokens,
-            embed_model.map(|id| EmbedArgs {
+            embed_model.filter(|id| !id.is_empty()).map(|id| EmbedArgs {
                 id,
                 ctx: embed_ctx,
                 threads: embed_threads,

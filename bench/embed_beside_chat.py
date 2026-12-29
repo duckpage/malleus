@@ -56,7 +56,10 @@ def chat(depth, seed=1, max_tokens=None):
     r = call("/v1/chat/completions", {
         "model": chat_id, "messages": [{"role": "user", "content": text}], "temperature": 0,
         "max_tokens": max_tokens or a.max_tokens, "chat_template_kwargs": {"enable_thinking": False}})
-    return r["choices"][0]["message"]["content"], r["timings"]
+    m = r["choices"][0]["message"]
+    text = (m.get("reasoning_content") or "") + (m.get("content") or "")
+    assert text or max_tokens == 1, "the chat model answered nothing: there is no text to compare"
+    return text, r["timings"]
 
 
 class Load:
