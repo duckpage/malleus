@@ -42,7 +42,7 @@ use malleus_sched::{Catalog, ModelSpec};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// `malleus --version`: the version the build was made from (the git tag, set by `build.rs`) and the license with
 /// where the source is. Apache-2.0 asks a redistribution to carry the attribution notices of `NOTICE`, so pointing at
@@ -2887,6 +2887,11 @@ fn serve(
     max_tokens: usize,
     embed: Option<EmbedArgs>,
 ) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()?;
+    let mut stopped = stop_on_signal(&rt)?;
     let models_dir = models::Layout::resolve(models_dir.as_deref())?;
     // The default model's run profile and the automatic context are settled here, before the catalog, the engine
     // and the runtime read the environment.
@@ -2915,53 +2920,81 @@ fn serve(
         preflight(&spec.path, spec.ctx, None)?;
         load_model(&spec.path)
     };
-    let engine = malleus_sched::Engine::start(initial, load)?;
+    let (engine, gpu) = match malleus_sched::Engine::start(initial, load) {
+        Ok(started) => started,
+        // Asked to stop while the model was loading: that is not a failure.
+        Err(_) if malleus_device::stopping() => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let cfg = malleus_api::Config {
         api_key,
         default_thinking,
         max_tokens_default: max_tokens,
     };
     let app = malleus_api::router(engine, catalog.clone(), chats, embedder, cfg);
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(4)
-        .enable_all()
-        .build()?;
     let default = catalog
         .default()
         .map(|s| format!(", default {}", s.id))
         .unwrap_or_else(|| ", no default: requests must name a model".to_string());
-    rt.block_on(async move {
+    let served = rt.block_on(async move {
         let listener = tokio::net::TcpListener::bind((host.as_str(), port)).await?;
         eprintln!(
             "serving {} model(s) on {host}:{port} (ctx {ctx}{default})",
             catalog.entries().len()
         );
-        axum::serve(listener, app)
-            .with_graceful_shutdown(async {
-                // In a container the server is PID 1, which ignores a SIGTERM it has no handler for: without this
-                // every `podman stop` / `systemctl stop` ran into its timeout and ended in SIGKILL.
-                #[cfg(unix)]
-                {
-                    use tokio::signal::unix::{SignalKind, signal};
-                    match signal(SignalKind::terminate()) {
-                        Ok(mut term) => {
-                            tokio::select! {
-                                _ = tokio::signal::ctrl_c() => {}
-                                _ = term.recv() => {}
-                            }
-                        }
-                        Err(_) => {
-                            let _ = tokio::signal::ctrl_c().await;
-                        }
-                    }
-                }
-                #[cfg(not(unix))]
-                let _ = tokio::signal::ctrl_c().await;
-                eprintln!("shutting down");
-            })
-            .await?;
+        let mut stop = stopped.clone();
+        let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+            let _ = stop.wait_for(|s| *s).await;
+        });
+        tokio::select! {
+            r = server => r?,
+            // A stream with no end (`/models/sse`) must not hold the process.
+            _ = async {
+                let _ = stopped.wait_for(|s| *s).await;
+                tokio::time::sleep(STOP_DRAIN).await;
+            } => {}
+        }
         Ok(())
-    })
+    });
+    gpu.stop();
+    // Not dropped: that would wait for an embedding batch still on its blocking thread.
+    rt.shutdown_background();
+    served
+}
+
+/// How long the open answers get to deliver their last event once a stop is asked for.
+const STOP_DRAIN: Duration = Duration::from_secs(1);
+/// The whole shutdown fits in the 10 s a container runtime waits before it kills.
+const STOP_LIMIT: Duration = Duration::from_secs(8);
+
+/// Listens for SIGTERM and Ctrl-C from before the model loads: in a container the server is PID 1, which ignores a
+/// SIGTERM it has no handler for, and a `podman stop` then ends in SIGKILL.
+fn stop_on_signal(rt: &tokio::runtime::Runtime) -> Result<tokio::sync::watch::Receiver<bool>> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let _in_rt = rt.enter();
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut int = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    rt.spawn(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            _ = int.recv() => {}
+            _ = term.recv() => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+        eprintln!("shutting down");
+        malleus_device::request_stop();
+        let _ = tx.send(true);
+        tokio::time::sleep(STOP_LIMIT).await;
+        eprintln!(
+            "shutting down: the GPU is still busy after {}s, leaving now",
+            STOP_LIMIT.as_secs()
+        );
+        malleus_device::exit_now(0);
+    });
+    Ok(rx)
 }
 
 fn health(port: u16) -> Result<()> {
