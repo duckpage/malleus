@@ -69,6 +69,12 @@ Use the render node of your AMD GPU (`ls -l /dev/dri/by-path/`). A Podman quadle
 and a Compose file are in [deploy/](../deploy/); the settings are in [environment](environment.md). Building the
 image or the binary from source goes through `scripts/dev.sh` ([AGENTS.md](../AGENTS.md#build)).
 
+### Stopping
+
+SIGTERM (`podman stop`, `systemctl stop`) and Ctrl-C work from the start of the process, model load included. The
+requests in flight are not finished: they end with an error, or with a closed connection when the GPU is in a long
+prompt step. Then the model is freed and the process exits with 0, after 8 seconds at most: podman kills at 10.
+
 ## Converting a model
 
 `convert` turns an upstream bf16 safetensors directory into a `.malleus` file:

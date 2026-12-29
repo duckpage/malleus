@@ -342,6 +342,8 @@ pub enum Command {
     Load(Arc<ModelSpec>),
     /// Drop the model with this id when it is the resident one, freeing the device memory.
     Unload(Arc<str>),
+    /// Wake an idle GPU thread so it sees that the process is stopping.
+    Stop,
 }
 
 /// Where one catalog entry stands. `Failed` carries why the last load failed, so a client polling the catalog stops
@@ -460,6 +462,22 @@ pub struct Engine {
     /// Wall clock (ms since the epoch) at which the request in flight started, 0 when the worker is idle. Read by
     /// the watchdog: a GPU kernel cannot be cancelled from the host, so an overrun has to end the process.
     busy_since: Arc<AtomicU64>,
+}
+
+/// The GPU thread, for whoever ends the process: it must be over before `main` returns, because the GPU runtime tears
+/// itself down there and crashes under a thread that is still freeing its buffers (#393).
+pub struct GpuThread {
+    tx: mpsc::Sender<Command>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl GpuThread {
+    /// Fails the requests in flight, frees the model and waits for the thread to end.
+    pub fn stop(self) {
+        malleus_device::request_stop();
+        let _ = self.tx.send(Command::Stop);
+        let _ = self.thread.join();
+    }
 }
 
 struct Rng(u64);
@@ -1942,7 +1960,7 @@ impl Engine {
     pub fn start(
         initial: Option<Arc<ModelSpec>>,
         mut load: impl FnMut(&ModelSpec) -> Result<Model> + Send + 'static,
-    ) -> Result<Engine> {
+    ) -> Result<(Engine, GpuThread)> {
         let (tx, rx) = mpsc::channel::<Command>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -1952,7 +1970,7 @@ impl Engine {
         let status = Status::default();
         let s2 = status.clone();
         let slots = malleus_model::memplan::sessions().max(1);
-        std::thread::Builder::new().name("malleus-gpu".into()).spawn(move || {
+        let thread = std::thread::Builder::new().name("malleus-gpu".into()).spawn(move || {
             let status = s2;
             let mut worker: Option<Worker> = None;
             let mut pending: std::collections::VecDeque<Box<Request>> = std::collections::VecDeque::new();
@@ -1969,6 +1987,20 @@ impl Engine {
             }
             let _ = ready_tx.send(Ok(()));
             loop {
+                if malleus_device::stopping() {
+                    while let Ok(cmd) = rx.try_recv() {
+                        route(cmd, &mut pending, &mut deferred, &q2);
+                    }
+                    let waiting = pending.drain(..).map(|r| r.events);
+                    for events in active.drain(..).map(|a| a.req.events).chain(waiting) {
+                        let _ = events.send(Event::Error("the server is shutting down".to_string()));
+                    }
+                    if worker.is_some() {
+                        // The kernels already queued still use the buffers freed next.
+                        let _ = malleus_device::synchronize();
+                    }
+                    break;
+                }
                 // A lost context fails every later request; only a restart recovers it (#336).
                 if let Some(err) = malleus_device::device_lost() {
                     while let Ok(cmd) = rx.try_recv() {
@@ -2013,6 +2045,8 @@ impl Engine {
                                     eprintln!("unloaded model {id}");
                                 }
                             }
+                            // The top of the loop acts on it.
+                            Command::Stop => {}
                             Command::Request(_) => unreachable!("requests are routed to `pending`"),
                         }
                     }
@@ -2166,14 +2200,22 @@ impl Engine {
                 }
             }
         })?;
-        ready_rx.recv()??;
-        start_watchdog(busy_since.clone())?;
-        Ok(Engine {
+        let gpu = GpuThread { tx: tx.clone(), thread };
+        let started = match ready_rx.recv() {
+            Ok(r) => r,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = started.and_then(|()| start_watchdog(busy_since.clone())) {
+            gpu.stop();
+            return Err(e);
+        }
+        let engine = Engine {
             tx,
             status,
             queued,
             busy_since,
-        })
+        };
+        Ok((engine, gpu))
     }
 
     pub fn submit(&self, req: Request) -> Result<()> {

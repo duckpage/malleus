@@ -195,6 +195,39 @@ pub fn device_lost() -> Option<String> {
     }
 }
 
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// Ends the device work of a process that is shutting down: from here on every allocation and every kernel launch
+/// fails, so a model load or a prompt stops within a layer instead of running to its end (#393).
+pub fn request_stop() {
+    STOPPING.store(true, Ordering::Relaxed);
+}
+
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::Relaxed)
+}
+
+fn check_stop() -> Result<()> {
+    if stopping() {
+        return Err(DeviceError::new("the process is shutting down"));
+    }
+    Ok(())
+}
+
+/// Ends the process without the exit handlers: the GPU runtime's own ones crash while another thread is still in it.
+pub fn exit_now(code: i32) -> ! {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(code: i32) -> !;
+        }
+        // SAFETY: `_exit` takes any code, touches no memory of ours and does not return.
+        unsafe { _exit(code) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code)
+}
+
 /// Free and total bytes the backend can hand out.
 pub fn mem_info() -> Result<(usize, usize)> {
     match active() {
@@ -493,6 +526,7 @@ impl DeviceBuffer {
     // The HIP ledger (`MALLEUS_ALLOC_LEDGER`) records the caller's file and line: the boundary passes it through.
     #[track_caller]
     pub fn alloc(bytes: usize) -> Result<Self> {
+        check_stop()?;
         match active() {
             Kind::Cpu => Ok(DeviceBuffer {
                 inner: Buf::Cpu(cpu::Buf::alloc(bytes)?),
@@ -1078,6 +1112,7 @@ impl Kernel {
         s: &Stream,
         args: &[Arg],
     ) -> Result<()> {
+        check_stop()?;
         if trace_kernels() && active() == Kind::Cpu {
             static SEEN: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
             if SEEN.lock().unwrap().insert(self.name.clone()) {
