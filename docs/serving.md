@@ -84,7 +84,7 @@ malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4-mls8.m
 ## Embeddings
 
 `MALLEUS_EMBED_MODEL=<id>` serves one embedding model of the models directory on `POST /v1/embeddings`
-([Qwen3-Embedding-0.6B](models/qwen3-embedding-0.6b.draft.md) is the one carried). It runs on the CPU with its own
+([Qwen3-Embedding-0.6B](models/qwen3-embedding-0.6b.md) is the one carried). It runs on the CPU with its own
 threads and stays resident beside the chat model: a search neither unloads the chat model nor waits behind it. A
 directory with only an embedding model gives a server that answers embeddings alone.
 

@@ -3,7 +3,8 @@
 **Hardware:** the CPU only, on every platform (AVX-512, AVX2 or NEON, found at start-up). It uses no GPU, so gfx1150,
 gfx1151 and gfx90c hosts run it beside their chat model. NEON is not measured.
 **Quantization:** MLS4 RTN, token table included; bf16 with `convert --embedding-bf16`.
-**Published:** no. The file is not on Hugging Face yet.
+**Published:** the MLS4 file, on [`duckpage/qwen3-embedding-0.6b-malleus`](https://huggingface.co/duckpage/qwen3-embedding-0.6b-malleus).
+The bf16 file is not.
 
 Text embeddings for `/v1/embeddings` ([serving](../serving.md#embeddings)): 28 dense layers, 1024 dimensions, last-token
 pooling, 32K native context (8192 served by default), Apache-2.0. Source: `Qwen/Qwen3-Embedding-0.6B` at `97b0c614`.
@@ -30,6 +31,8 @@ greedy text does not change:
 | chat decode, 25-token prompt | 18.0 tok/s | 16.4 tok/s |
 | chat decode, 8K prompt | 17.0 tok/s | 16.7 tok/s |
 | chat prefill, 8K prompt | 451 tok/s | 394 tok/s |
+
+With the embedder resident and idle, speed, text and prompt cache reuse are those of a server without it.
 
 One short query takes 0.6 s alone, 1.2 s while the chat model decodes and 1.1 s during its prefill.
 
