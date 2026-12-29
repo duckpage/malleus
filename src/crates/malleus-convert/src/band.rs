@@ -1,9 +1,10 @@
-//! Rewrites a hy4 model file with the routed experts of some layers in bands of MLS4, MLS3 and MLS2 (#344).
+//! Rewrites a model file with the routed experts of some layers in bands of 4, 3 and 2 bits (#344, #382).
 //!
 //! A plan gives, per layer, the experts in their new order (most used first) and the bands: how many experts each
-//! holds and at how many bits its gate|up and down are stored. The router rows and the selection bias are permuted
+//! holds and at how many bits its two projections are stored. The router rows and the selection bias are permuted
 //! with the experts, so the model computes the same function; only the widths change. 4-bit bands copy the experts
-//! of the source file; 3- and 2-bit bands take them from `scripts/calibrate.py --expert-low-widths`.
+//! of the source file (MLS4 for hy4, the release's MXFP4 for NemoChonk); 3- and 2-bit bands take them from the
+//! calibration (`scripts/calibrate.py --expert-low-widths`, `scripts/nemochonk_expert_calibrate.py`).
 
 use anyhow::{Context, Result, bail, ensure};
 use malleus_gguf::gguf::{Gguf, GgufWriter};
@@ -88,6 +89,42 @@ enum Piece {
     },
 }
 
+/// Where one family keeps its routed experts.
+struct Family {
+    /// The prefix of a layer's tensor names, followed by the layer index.
+    layers: &'static str,
+    /// The MoE block of layer `li`.
+    base: fn(usize) -> String,
+    /// The tensors with one row per expert, after the base: the router's rows and its bias.
+    router: [&'static str; 2],
+    /// The two expert stacks, after `{base}.experts.`.
+    stacks: [&'static str; 2],
+    /// The native 4-bit format: MLS4 (`[E, N, K]` and fp16 scales per 128) or MXFP4 (`[E, N, K/2]` bytes and e8m0
+    /// scales per 32).
+    mxfp4: bool,
+}
+
+const HY4: Family = Family {
+    layers: "model.layers.",
+    base: |li| format!("model.layers.{li}.mlp"),
+    router: ["gate.weight", "gate.e_score_correction_bias"],
+    stacks: ["gate_up_proj", "down_proj"],
+    mxfp4: false,
+};
+
+const NEMOCHONK: Family = Family {
+    layers: "layers.",
+    base: |li| format!("layers.{li}"),
+    router: ["gate.weight", "router_biases"],
+    stacks: ["w1", "w2"],
+    mxfp4: true,
+};
+
+/// The `mlsb<n>` of a banded file's name: `n` is the average bits an expert weight takes, scales included, rounded.
+fn band_tag(bytes: usize, weights: usize) -> Option<String> {
+    (weights > 0).then(|| format!("mlsb{}", (bytes * 8 + weights / 2) / weights))
+}
+
 /// Writes `out`: `model` with the experts of the planned layers in bands. Returns the bytes saved.
 pub fn band(
     model: &Path,
@@ -97,10 +134,14 @@ pub fn band(
     log: &dyn Fn(&str),
 ) -> Result<i64> {
     let g = Gguf::open(model)?;
-    ensure!(g.malleus_arch()? == "hy4", "`band` rewrites hy4 files only");
+    let fam = match g.malleus_arch()? {
+        "hy4" => &HY4,
+        "nemochonk" => &NEMOCHONK,
+        a => bail!("`band` rewrites hy4 and nemochonk files, not {a}"),
+    };
     let calib = experts.map(SafeTensors::open_dir).transpose()?;
     let layer_of = |name: &str| -> Option<usize> {
-        let rest = name.strip_prefix("model.layers.")?;
+        let rest = name.strip_prefix(fam.layers)?;
         rest.split('.').next()?.parse().ok()
     };
     let mut w = GgufWriter::new();
@@ -109,6 +150,7 @@ pub fn band(
     }
     let mut pieces: Vec<Piece> = Vec::new();
     let (mut before, mut after) = (0i64, 0i64);
+    let mut weights = 0usize;
     for t in g.tensors() {
         let name = t.name.as_str();
         let Some(lp) = layer_of(name).and_then(|li| plan.get(&li)) else {
@@ -118,8 +160,8 @@ pub fn band(
         };
         let li = layer_of(name).unwrap();
         let ne = lp.order.len();
-        let base = format!("model.layers.{li}.mlp");
-        if name == format!("{base}.gate.weight") || name == format!("{base}.gate.e_score_correction_bias") {
+        let base = (fam.base)(li);
+        if fam.router.iter().any(|r| name == format!("{base}.{r}")) {
             ensure!(
                 t.shape[0] == ne,
                 "{name}: {} rows, the plan orders {ne} experts",
@@ -134,9 +176,10 @@ pub fn band(
             });
             continue;
         }
-        let stack = ["gate_up_proj", "down_proj"]
+        let stack = fam
+            .stacks
             .into_iter()
-            .find(|s| name == format!("{base}.experts.{s}"));
+            .position(|s| name == format!("{base}.experts.{s}"));
         if name.starts_with(&format!("{base}.experts.")) && name.ends_with(".scales") {
             // Written with their stack below.
             before += t.size as i64;
@@ -147,16 +190,19 @@ pub fn band(
             pieces.push(Piece::Copy(name.to_string()));
             continue;
         };
+        let native = if fam.mxfp4 { DType::F4E2M1 } else { DType::Mls4 };
         ensure!(
-            t.dtype == DType::Mls4 && t.shape[0] == ne,
-            "{name}: expected MLS4 [{ne}, ..]"
+            t.dtype == native && t.shape[0] == ne,
+            "{name}: expected {native:?} [{ne}, ..]"
         );
         before += t.size as i64;
-        let (n, k) = (t.shape[1], t.shape[2]);
+        // MXFP4 stacks count bytes on their last axis, two weights each.
+        let (n, k) = (t.shape[1], if fam.mxfp4 { 2 * t.shape[2] } else { t.shape[2] });
+        weights += ne * n * k;
         let groups = k / malleus_gguf::quant::BLOCK;
         let mut lo = 0;
         for (bi, &(count, gu_bits, dn_bits)) in lp.bands.iter().enumerate() {
-            let bits = if stack == "gate_up_proj" { gu_bits } else { dn_bits };
+            let bits = if stack == 0 { gu_bits } else { dn_bits };
             let rows = lp.order[lo..lo + count].to_vec();
             let out_name = format!("{name}.band{bi}");
             let (src, src_scales, calib_src) = if bits == 4 {
@@ -175,21 +221,31 @@ pub fn band(
                 );
                 (s.clone(), format!("{s}.scales"), true)
             };
-            w.add_tensor(&out_name, dtype_of(bits), &[count, n, k]);
-            pieces.push(Piece::Rows {
-                src,
-                calib: calib_src,
-                rows: rows.clone(),
-                row_bytes: n * k * bits / 8,
-            });
-            w.add_tensor(&format!("{out_name}.scales"), DType::F16, &[count, n, groups]);
-            pieces.push(Piece::Rows {
-                src: src_scales,
-                calib: calib_src,
-                rows,
-                row_bytes: n * groups * 2,
-            });
-            after += (count * (n * k * bits / 8 + n * groups * 2)) as i64;
+            // (dtype, shape, row bytes) of the weights and of their scales
+            let (wq, ws) = if bits == 4 && fam.mxfp4 {
+                (
+                    (DType::F4E2M1, [count, n, k / 2], n * k / 2),
+                    (DType::F8E8M0, [count, n, k / 32], n * k / 32),
+                )
+            } else {
+                (
+                    (dtype_of(bits), [count, n, k], n * k * bits / 8),
+                    (DType::F16, [count, n, groups], n * groups * 2),
+                )
+            };
+            for ((dt, shape, row_bytes), (tname, src)) in [wq, ws]
+                .into_iter()
+                .zip([(out_name.clone(), src), (format!("{out_name}.scales"), src_scales)])
+            {
+                w.add_tensor(&tname, dt, &shape);
+                pieces.push(Piece::Rows {
+                    src,
+                    calib: calib_src,
+                    rows: rows.clone(),
+                    row_bytes,
+                });
+                after += (count * row_bytes) as i64;
+            }
             lo += count;
         }
         log(&format!("{name}: {} bands", lp.bands.len()));
@@ -198,6 +254,14 @@ pub fn band(
         if !g.tensors().iter().any(|t| layer_of(&t.name) == Some(*li)) {
             bail!("plan: layer {li} is not in {}", model.display());
         }
+    }
+    // As in the converter: the name is all a listing shows, so it says the experts are banded and at what size.
+    let name = out.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if let Some(tag) = band_tag(after as usize, weights).filter(|t| !name.contains(t.as_str())) {
+        log(&format!(
+            "warning: {name} carries banded experts: name it `<model>-{tag}.malleus` (`-{tag}-mls8` with the MLS8 \
+             prefill copy)"
+        ));
     }
     let mut sink = w.begin(out)?;
     let mut buf = vec![0u8; 64 << 20];
@@ -234,4 +298,16 @@ pub fn band(
     }
     sink.finish()?;
     Ok(before - after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::band_tag;
+
+    #[test]
+    fn the_band_tag_rounds_the_average_bits() {
+        // 128 MXFP4 experts (4.25 bits with the scales) and 384 MLS3 (3.125) of 512: 3.41 bits
+        assert_eq!(band_tag(128 * 4352 + 384 * 3200, 512 * 8192).as_deref(), Some("mlsb3"));
+        assert_eq!(band_tag(0, 0), None);
+    }
 }

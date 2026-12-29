@@ -10,7 +10,9 @@ pub const SUPPORTED_ARCHS: &[&str] = &["gfx90c", "gfx1150", "gfx1151"];
 /// without those kernels (build.rs, `__has_builtin` guards) and its profile takes the SIMD paths.
 pub fn matrix_cores(arch: &str) -> bool {
     // The CPU has no WMMA either: its GEMMs are the GEMV arithmetic over T rows, never the int8 tiles.
-    arch != "gfx90c" && arch != "cpu"
+    // `MALLEUS_MATRIX=0` takes the paths of a target without them on one that has them, to check those paths (#382).
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    arch != "gfx90c" && arch != "cpu" && !*OFF.get_or_init(|| std::env::var("MALLEUS_MATRIX").is_ok_and(|v| v == "0"))
 }
 
 const KERNEL_NAMES: &[(&str, &[&str])] = &[
@@ -25,6 +27,8 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "attention_gather",
             "attention_gather_q1",
             "attention_gather_q1s",
+            "attention_gather_q1v",
+            "attention_gather_q1sv",
             "attention_gather_ks",
             "attention_gather_u",
             "kv_pattern",
@@ -125,6 +129,14 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
             "nc_add",
             "nc_route",
             "nc_mx4_slots_h",
+            "nc_moe_mx4_simd",
+            "nc_moe_mls3_simd",
+            "nc_moe_mls2_simd",
+            "nc_mls3_slots_h",
+            "nc_mls2_slots_h",
+            "nc_rot_rows",
+            "nc_rot_rows_h",
+            "nc_gather_h",
             "nc_slot_sum",
             "nc_ix_prep",
             "nc_ix_key",
@@ -325,7 +337,13 @@ const KERNEL_NAMES: &[(&str, &[&str])] = &[
     ),
     (
         "simd",
-        &["gemm_simd_mls4", "gemm_simd_mls8", "moe_gather_f32", "moe_gemm_expert"],
+        &[
+            "hadamard128_simd",
+            "gemm_simd_mls4",
+            "gemm_simd_mls8",
+            "moe_gather_f32",
+            "moe_gemm_expert",
+        ],
     ),
     (
         "mls3",

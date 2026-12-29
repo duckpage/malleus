@@ -4,7 +4,7 @@ use std::process::Command;
 /// Modules not built for a target without gfx11 matrix cores (gfx90c): every kernel in them is WMMA, or belongs to a
 /// family that profile does not serve. The kernels such a target needs from mixed files are guarded in the source.
 fn skip_for(arch: &str, stem: &str) -> bool {
-    arch == "gfx90c" && matches!(stem, "wmma" | "deltanet" | "hy4" | "inkling2" | "nemochonk")
+    arch == "gfx90c" && matches!(stem, "wmma" | "deltanet" | "hy4" | "inkling2")
 }
 
 fn main() {

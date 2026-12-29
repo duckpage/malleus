@@ -2085,9 +2085,7 @@ fn attention_combine(a: &mut Args) -> Result<()> {
 /// launches with argument lists from before a kernel changed) made impossible to repeat here.
 const TABLE: &[(&str, usize, Impl)] = &[
     ("gemm_mls4", 8, q4::gemm_mls4),
-    ("gemm_simd_mls4", 8, q4::gemm_mls4),
     ("gemm_mls8", 8, q4::gemm_mls8),
-    ("gemm_simd_mls8", 8, q4::gemm_mls8),
     ("moe_sort", 11, q4::moe_sort),
     ("moe_gather_f32", 6, q4::moe_gather_f32),
     ("moe_gemm_expert", 9, q4::moe_gemm_expert),

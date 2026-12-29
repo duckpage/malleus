@@ -1021,6 +1021,163 @@ extern "C" __global__ void __launch_bounds__(256) attention_gather_u(float* out,
 
 #endif
 
+// attention_gather_q1 / _q1s for a target without matrix cores (gfx90c, #382), built for every target so that
+// `MALLEUS_MATRIX=0` checks it on one with them: the same keys, layouts and outputs, on the vector units, for 16
+// query heads on a K/V head. One block of HD threads per (query, kv head[, split]), 256 keys a tile. A thread scores
+// one key for the 16 heads, whose query values are the same for every thread and come through the scalar cache into
+// SGPRs; the online softmax runs 16 threads a head; then every thread carries its head dim through P V, two heads a
+// packed fp16 FMA, 64 keys a partial sum.
+#define GQ_KT 256
+#define GQ_H 16
+typedef _Float16 gq_h2 __attribute__((ext_vector_type(2)));
+typedef _Float16 gq_h8 __attribute__((ext_vector_type(8)));
+typedef float gq_f4 __attribute__((ext_vector_type(4)));
+typedef const __attribute__((address_space(4))) gq_f4* gq_sptr;  // constant space: a uniform read is an s_load
+template <bool PART>
+__device__ __forceinline__ void gather_q1_simd(float* out, const float* q, const _Float16* kc, const _Float16* vc,
+                                               const int* list, const int* cnt, int cache_pos0, int ctx, int nh,
+                                               int nkv, int L, int R, float scale, int split, int S, int nsplit) {
+    static_assert(HD == GQ_KT, "a thread is a key, then a head dim");
+    __shared__ __attribute__((aligned(16))) float sc[GQ_H][GQ_KT];
+    __shared__ __attribute__((aligned(16))) gq_h2 ps[GQ_KT][GQ_H / 2];
+    __shared__ __attribute__((aligned(16))) float red[GQ_H][16];
+    __shared__ float cr[GQ_H], mm[GQ_H], ll[GQ_H];
+    __shared__ int keys[GQ_KT];
+    const int d = threadIdx.x, hr = d % GQ_H, gr = d / GQ_H;  // the softmax's (head, 16 keys) of this thread
+    const int t = (int)blockIdx.x, kh = blockIdx.y;
+    if (nh != GQ_H * nkv) return;
+    const float* qh = q + ((size_t)t * nh + kh * GQ_H) * HD;
+    float o[GQ_H], m = -INFINITY, l = 0.f;
+#pragma unroll
+    for (int h = 0; h < GQ_H; ++h) o[h] = 0.f;
+    const int pos = cache_pos0 + t, tail0 = (pos + 1) / R * R;
+    const int nsel = cnt[t] * R, n = nsel + pos + 1 - tail0;
+    const int* kl = list + (size_t)t * L;
+    const int k_lo = PART ? split * S : 0, k_hi = PART ? min(n, (split + 1) * S) : n;
+    const _Float16* kbase = kc + (size_t)kh * ctx * HD;
+    for (int k0 = k_lo; k0 < k_hi; k0 += GQ_KT) {
+        const int nk = min(GQ_KT, k_hi - k0), j = k0 + d;
+        int key = d < nk ? (j < nsel ? kl[j / R] * R + j % R : tail0 + j - nsel) : -1;
+        if (key > pos) key = -1;
+        const int kr = max(key, 0);
+        keys[d] = kr;
+        float s[GQ_H];
+#pragma unroll
+        for (int h = 0; h < GQ_H; ++h) s[h] = 0.f;
+        // K [ctx/32][HD/8][32][8]: the 8 dims of a group of one key are contiguous
+        const _Float16* kp = kbase + (size_t)(kr / 32) * HD * 32 + (size_t)(kr % 32) * 8;
+        if (d / 64 * 64 < nk) {
+            for (int g = 0; g < HD / 8; ++g) {
+                const gq_h8 kv = *(const gq_h8*)(kp + g * 256);
+#pragma unroll
+                for (int c4 = 0; c4 < 8; c4 += 4) {
+                    // the asm keeps these reads after the FMAs of the step before: hoisted they spill
+                    const float* qp = qh + g * 8 + c4;
+                    __asm__ volatile("" : "+s"(qp), "+v"(s[0]));
+                    gq_f4 qv[GQ_H];
+#pragma unroll
+                    for (int h = 0; h < GQ_H; ++h) qv[h] = *(gq_sptr)(qp + h * HD);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        const float kx = (float)kv[c4 + c];
+#pragma unroll
+                        for (int h = 0; h < GQ_H; ++h) s[h] = fmaf(qv[h][c], kx, s[h]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int h = 0; h < GQ_H; ++h) sc[h][d] = key >= 0 ? s[h] * scale : -INFINITY;
+        __syncthreads();
+        gq_f4 sv[4];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            sv[i] = *(const gq_f4*)&sc[hr][gr * 16 + i * 4];
+            mx = fmaxf(mx, fmaxf(fmaxf(sv[i].x, sv[i].y), fmaxf(sv[i].z, sv[i].w)));
+        }
+        red[hr][gr] = mx;
+        __syncthreads();
+        mx = m;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const gq_f4 r = *(const gq_f4*)&red[hr][i * 4];
+            mx = fmaxf(mx, fmaxf(fmaxf(r.x, r.y), fmaxf(r.z, r.w)));
+        }
+        const float c = mx == -INFINITY ? 1.f : __expf(m - mx);
+        m = mx;
+        float sum = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const float x = sv[i / 4][i % 4], p = x == -INFINITY ? 0.f : __expf(x - mx);
+            ((_Float16*)&ps[gr * 16 + i][0])[hr] = (_Float16)p;
+            sum += p;
+        }
+        __syncthreads();
+        red[hr][gr] = sum;
+        if (gr == 0) cr[hr] = c;
+        __syncthreads();
+        l *= c;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const gq_f4 r = *(const gq_f4*)&red[hr][i * 4];
+            l += (r.x + r.y) + (r.z + r.w);
+        }
+#pragma unroll
+        for (int h = 0; h < GQ_H; ++h) o[h] *= cr[h];
+        for (int k1 = 0; k1 < nk; k1 += 64) {
+            gq_h2 a[GQ_H / 2];
+#pragma unroll
+            for (int i = 0; i < GQ_H / 2; ++i) a[i] = (gq_h2)(_Float16)0;
+            for (int k2 = k1; k2 < min(k1 + 64, nk); k2 += 8) {
+                _Float16 v[8];
+                // past nk the weights are zero and the key is 0
+#pragma unroll
+                for (int i = 0; i < 8; ++i) v[i] = vc[((size_t)keys[k2 + i] * nkv + kh) * HD + d];
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const gq_h8 p0 = *(const gq_h8*)&ps[k2 + i][0], p1 = *(const gq_h8*)&ps[k2 + i][4];
+                    const gq_h2 vv = (gq_h2)v[i];
+                    a[0] = p0.s01 * vv + a[0], a[1] = p0.s23 * vv + a[1];
+                    a[2] = p0.s45 * vv + a[2], a[3] = p0.s67 * vv + a[3];
+                    a[4] = p1.s01 * vv + a[4], a[5] = p1.s23 * vv + a[5];
+                    a[6] = p1.s45 * vv + a[6], a[7] = p1.s67 * vv + a[7];
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < GQ_H / 2; ++i) o[2 * i] += (float)a[i].x, o[2 * i + 1] += (float)a[i].y;
+        }
+        __syncthreads();
+    }
+    if (gr == 0) mm[hr] = m, ll[hr] = l;
+    __syncthreads();
+#pragma unroll
+    for (int h = 0; h < GQ_H; ++h) {
+        if constexpr (PART) {
+            float* dst = out + (((size_t)t * nh + kh * GQ_H + h) * nsplit + split) * (HD + 2);
+            if (d == 0) dst[0] = mm[h], dst[1] = ll[h];
+            dst[2 + d] = o[h];
+        } else {
+            out[((size_t)t * nh + kh * GQ_H + h) * HD + d] = o[h] / ll[h];
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(HD) attention_gather_q1v(float* out, const float* q, const _Float16* kc,
+                                                                    const _Float16* vc, const int* list, const int* cnt,
+                                                                    int T, int cache_pos0, int ctx, int nh, int nkv,
+                                                                    int L, int R, float scale) {
+    gather_q1_simd<false>(out, q, kc, vc, list, cnt, cache_pos0, ctx, nh, nkv, L, R, scale, 0, 0, 1);
+}
+
+extern "C" __global__ void __launch_bounds__(HD) attention_gather_q1sv(float* part, const float* q, const _Float16* kc,
+                                                                     const _Float16* vc, const int* list,
+                                                                     const int* cnt, int T, int cache_pos0, int ctx,
+                                                                     int nh, int nkv, int L, int R, float scale,
+                                                                     int S, int nsplit) {
+    gather_q1_simd<true>(part, q, kc, vc, list, cnt, cache_pos0, ctx, nh, nkv, L, R, scale, (int)blockIdx.z, S, nsplit);
+}
+
 // --------------------------------------------------------------------------------------------- microbenchmark
 // The addressing of the old `attention_split` with no math, to tell a bandwidth problem from a compute problem
 // (docs/context-degradation.md). Both read the same unique bytes; `kv_pattern` launches one block per q head

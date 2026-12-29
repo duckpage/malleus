@@ -187,6 +187,9 @@ DCO              Developer Certificate of Origin, the sign-off every commit carr
 - **The name says which one it is**: `<model>-mls4.malleus` for a single copy, `<model>-mls4-mls8.malleus` for
   the double one. The converter warns when the name and the content disagree; never hide a second copy behind a
   name that does not say so.
+- **Banded experts are `mlsb<n>`**: a file whose routed experts sit in bands of 4, 3 and 2 bits (`malleus band`) is
+  `<model>-mlsb<n>.malleus`, or `<model>-mlsb<n>-mls8.malleus` with the prefill copy, where `<n>` is the average bits
+  an expert weight takes, rounded. The bands themselves go on the model page and on the card.
 - **One Hugging Face repo per model, named `<model>-malleus`** (`duckpage/<model>-malleus`, e.g.
   `duckpage/hy4-flash-malleus`): the suffix says the repo holds Malleus files, as `-GGUF` does on the Hub. Every file
   of that model (MLS4, MLS2, banded, an MLS8 prefill copy) goes in the same repo under its own name, and the card

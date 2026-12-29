@@ -262,9 +262,51 @@ struct Experts {
     latent_norm: DeviceBuffer,
     shared_w1: Linear,
     shared_w2: Linear,
-    /// The fused experts: `[E, rows, K/2]` e2m1 pairs and `[E, rows, K/32]` e8m0 scales.
-    w1: (DeviceBuffer, DeviceBuffer),
-    w2: (DeviceBuffer, DeviceBuffer),
+    /// The routed experts in bands of consecutive experts (#382); one MXFP4 band for a file without bands.
+    bands: Vec<ExpertBand>,
+}
+
+/// The experts `lo .. hi` of a layer, each projection at its width.
+struct ExpertBand {
+    lo: usize,
+    hi: usize,
+    w1: BandStack,
+    w2: BandStack,
+}
+
+/// One projection of a band: `bits` 4 is the release's MXFP4 (`[n, rows, K/2]` e2m1 pairs, `[n, rows, K/32]` e8m0),
+/// 3 and 2 are MLS3 and MLS2 on rotated inputs (`[n, rows, K]` codes, `[n, rows, K/128]` fp16).
+struct BandStack {
+    bits: usize,
+    q: DeviceBuffer,
+    s: DeviceBuffer,
+}
+
+impl BandStack {
+    /// The slotwise and the SIMD grouped kernel of this width.
+    fn kernels(&self) -> (&'static str, &'static str) {
+        match self.bits {
+            4 => ("nc_mx4_slots_h", "nc_moe_mx4_simd"),
+            3 => ("nc_mls3_slots_h", "nc_moe_mls3_simd"),
+            _ => ("nc_mls2_slots_h", "nc_moe_mls2_simd"),
+        }
+    }
+}
+
+impl Experts {
+    /// The file without bands: one MXFP4 stack, which keeps the matrix-core kernels it always ran.
+    fn plain(&self) -> bool {
+        self.bands.len() == 1 && self.bands[0].w1.bits == 4 && self.bands[0].w2.bits == 4
+    }
+
+    /// The first expert whose projection (0: w1, 1: w2) reads rotated inputs, if any: the loader keeps the 4-bit
+    /// bands of each projection first, so the rotated rows are those of the experts from here on.
+    fn rotated_from(&self, proj: usize) -> Option<usize> {
+        self.bands
+            .iter()
+            .find(|b| (if proj == 0 { &b.w1 } else { &b.w2 }).bits < 4)
+            .map(|b| b.lo)
+    }
 }
 
 struct Block {
@@ -471,17 +513,59 @@ fn load_mqa(src: &dyn TensorSource, up: &mut Uploader, a: &str, g: &Geometry) ->
 
 fn load_experts(src: &dyn TensorSource, up: &mut Uploader, p: &str, g: &Geometry) -> Result<Experts> {
     let (hd, e, l, eh) = (g.hidden, g.experts, g.latent, g.expert_hidden);
-    let ex = |name: &str, rows: usize, k: usize, up: &mut Uploader| -> Result<(DeviceBuffer, DeviceBuffer)> {
-        Ok((
-            up.typed(src, &format!("{p}.experts.{name}"), DType::F4E2M1, &[e, rows, k / 2])?,
-            up.typed(
-                src,
-                &format!("{p}.experts.{name}.scales"),
-                DType::F8E8M0,
-                &[e, rows, k / 32],
-            )?,
-        ))
+    let stack = |name: &str, n: usize, rows: usize, k: usize, up: &mut Uploader| -> Result<BandStack> {
+        let info = src.info(name).with_context(|| format!("missing tensor {name}"))?;
+        Ok(match info.dtype {
+            DType::F4E2M1 => BandStack {
+                bits: 4,
+                q: up.typed(src, name, DType::F4E2M1, &[n, rows, k / 2])?,
+                s: up.typed(src, &format!("{name}.scales"), DType::F8E8M0, &[n, rows, k / 32])?,
+            },
+            dt @ (DType::Mls3 | DType::Mls2) => BandStack {
+                bits: if dt == DType::Mls3 { 3 } else { 2 },
+                q: up.typed(src, name, dt, &[n, rows, k])?,
+                s: up.typed(src, &format!("{name}.scales"), DType::F16, &[n, rows, k / 128])?,
+            },
+            dt => bail!("{name}: experts in {dt:?}, expected MXFP4, MLS3 or MLS2"),
+        })
     };
+    let (w1n, w2n) = (format!("{p}.experts.w1"), format!("{p}.experts.w2"));
+    let mut bands = Vec::new();
+    if src.info(&w1n).is_some() {
+        bands.push(ExpertBand {
+            lo: 0,
+            hi: e,
+            w1: stack(&w1n, e, eh, l, up)?,
+            w2: stack(&w2n, e, l, eh, up)?,
+        });
+    } else {
+        // A banded file (`malleus band`): `.band0`, `.band1`, ... in expert order.
+        let mut lo = 0;
+        while let Some(info) = src.info(&format!("{w1n}.band{}", bands.len())) {
+            let (i, n) = (bands.len(), *info.shape.first().context("expert band shape")?);
+            bands.push(ExpertBand {
+                lo,
+                hi: lo + n,
+                w1: stack(&format!("{w1n}.band{i}"), n, eh, l, up)?,
+                w2: stack(&format!("{w2n}.band{i}"), n, l, eh, up)?,
+            });
+            lo += n;
+        }
+        ensure!(
+            !bands.is_empty() && lo == e,
+            "{p}: the expert bands cover {lo} of {e} experts"
+        );
+        for proj in 0..2 {
+            let bits: Vec<usize> = bands
+                .iter()
+                .map(|b| if proj == 0 { b.w1.bits } else { b.w2.bits })
+                .collect();
+            ensure!(
+                bits.windows(2).all(|w| w[0] == 4 || w[1] < 4),
+                "{p}: a 4-bit band after a 3- or 2-bit one ({bits:?}); the rotated rows must be the last experts"
+            );
+        }
+    }
     Ok(Experts {
         gate: up.linear(src, &format!("{p}.gate"), e, hd)?,
         bias: DeviceBuffer::from_slice(&f32_vec(src, &format!("{p}.router_biases"), e)?)?,
@@ -490,8 +574,7 @@ fn load_experts(src: &dyn TensorSource, up: &mut Uploader, p: &str, g: &Geometry
         latent_norm: up.tensor(src, &format!("{p}.routed_expert_norm.weight"), &[l])?,
         shared_w1: up.linear(src, &format!("{p}.shared_experts.w1"), eh, hd)?,
         shared_w2: up.linear(src, &format!("{p}.shared_experts.w2"), hd, eh)?,
-        w1: ex("w1", eh, l, up)?,
-        w2: ex("w2", l, eh, up)?,
+        bands,
     })
 }
 
@@ -780,7 +863,7 @@ impl Step {
             offs: DeviceBuffer::alloc((g.experts + 1) * 4)?,
             perm: DeviceBuffer::alloc(p * 4)?,
             pos: DeviceBuffer::alloc(p * 4)?,
-            tiles: DeviceBuffer::alloc((p.div_ceil(crate::engine::MOE_BM) + 3 * g.experts + 1) * 8)?,
+            tiles: DeviceBuffer::alloc((p.div_ceil(SIMD_MOE_ROWS) + 3 * g.experts + 1) * 8)?,
             ntiles: DeviceBuffer::alloc(8)?,
             xq: DeviceBuffer::alloc(t * l)?,
             xs: f32s(t * l / 128)?,
@@ -1257,7 +1340,12 @@ fn mqa(
         )?;
         gemm(model, sp, &sp.e, &sp.f, &a.ix.wq, t)?;
         // a prompt chunk scores on the matrix cores, 32 rows a block; a step or a verify, one row
-        if t >= 16 && ih == 4 && idim == 128 && std::env::var("NC_IXW").map_or(true, |v| v != "0") {
+        if model.matrix_cores()
+            && t >= 16
+            && ih == 4
+            && idim == 128
+            && std::env::var("NC_IXW").map_or(true, |v| v != "0")
+        {
             k.get("nc_ix_score_wmma").launch(
                 (n.div_ceil(256) as u32, t.div_ceil(32) as u32, 1),
                 (256, 1, 1),
@@ -1412,11 +1500,18 @@ fn mqa(
     let (list, stride) = sel.map_or((&sp.ix_all, 0), |s| (s, g.index_topk));
     let ctx_pad = max_ctx.div_ceil(32) * 32;
     let scale = (d as f32).powf(-0.5);
+    // the WMMA kernel is four waves of 32; the vector one on a target without matrix cores, a thread a head dim (#382)
+    let mc = model.matrix_cores();
+    let (gq1, gq1s, gather_threads): (&str, &str, u32) = if mc {
+        ("attention_gather_q1", "attention_gather_q1s", 128)
+    } else {
+        ("attention_gather_q1v", "attention_gather_q1sv", 256)
+    };
     if t <= GATHER_SPLIT_ROWS {
         let ns = gather_splits(g);
-        k.get("attention_gather_q1s").launch(
+        k.get(gq1s).launch(
             (t as u32, 1, ns as u32),
-            (128, 1, 1),
+            (gather_threads, 1, 1),
             0,
             st,
             &[
@@ -1446,9 +1541,9 @@ fn mqa(
             &[(&sp.d).into(), (&sp.attn_part).into(), ns.into()],
         )?;
     } else {
-        k.get("attention_gather_q1").launch(
+        k.get(gq1).launch(
             (t as u32, 1, 1),
-            (128, 1, 1),
+            (gather_threads, 1, 1),
             0,
             st,
             &[
@@ -1776,8 +1871,11 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Resu
     let acc = &sp.acc;
     // `MALLEUS_NC_GROUPED=0`: the per-pair path at every size, for an A/B of the grouped GEMMs.
     let grouped_on = std::env::var("MALLEUS_NC_GROUPED").map_or(true, |v| v != "0");
-    if grouped_on && t >= GROUPED_T && model.matrix_cores() {
+    // A banded file takes the SIMD grouped GEMMs on every target for now: the matrix-core ones read MXFP4 only.
+    if grouped_on && t >= GROUPED_T && model.matrix_cores() && m.plain() {
         grouped(model, sp, g, m, t)?;
+    } else if grouped_on && t >= GROUPED_T {
+        grouped_simd(model, sp, g, m, t)?;
     } else {
         slotwise(model, sp, g, m, t)?;
     }
@@ -1797,7 +1895,9 @@ fn routed(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Resu
     model.gemm(st, &sp.xr, &sp.xh, &sp.xsc, &sp.u2, Act::X(&sp.e), &m.up, t, false)
 }
 
-/// Every (token, slot) pair of both projections in one launch each, then the ordered sum into `acc`.
+/// Every (token, slot) pair of both projections, one launch a band each, then the ordered sum into `acc`. The MLS
+/// bands read the latent rotated into `yout` (free until the down projection writes it) and the hidden rows of their
+/// pairs rotated in place.
 fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Result<()> {
     let st = &model.stream;
     let (l, eh, topk) = (g.latent, g.expert_hidden, g.top_k);
@@ -1805,27 +1905,49 @@ fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Re
     let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
     let (hidden, slots) = (&sp.hidden, &sp.yout);
     let rows = 32;
-    for (out, x, (q, sc), n, k, mode) in [(hidden, lat, &m.w1, eh, l, 1i32), (slots, hidden, &m.w2, l, eh, 3)] {
-        model.k.get("nc_mx4_slots_h").launch(
-            (n.div_ceil(rows) as u32, r as u32, 1),
-            (256, 1, 1),
+    let launch =
+        |b: &ExpertBand, w: &BandStack, out: &DeviceBuffer, x: &DeviceBuffer, n: usize, k: usize, mode: i32| {
+            model.k.get(w.kernels().0).launch(
+                (n.div_ceil(rows) as u32, r as u32, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    out.into(),
+                    x.into(),
+                    ids.into(),
+                    wts.into(),
+                    (&w.q).into(),
+                    (&w.s).into(),
+                    r.into(),
+                    n.into(),
+                    k.into(),
+                    mode.into(),
+                    g.clamp.into(),
+                    topk.into(),
+                    b.lo.into(),
+                    b.hi.into(),
+                ],
+            )
+        };
+    if m.rotated_from(0).is_some() {
+        model.k.get("hadamard128").launch(
+            ((t * l / 128) as u32, 1, 1),
+            (128, 1, 1),
             0,
             st,
-            &[
-                out.into(),
-                x.into(),
-                ids.into(),
-                wts.into(),
-                q.into(),
-                sc.into(),
-                r.into(),
-                n.into(),
-                k.into(),
-                mode.into(),
-                g.clamp.into(),
-                topk.into(),
-            ],
+            &[slots.into(), lat.into(), (&model.signs).into(), l.into()],
         )?;
+    }
+    for b in &m.bands {
+        let x = if b.w1.bits < 4 { slots } else { lat };
+        launch(b, &b.w1, hidden, x, eh, l, 1)?;
+    }
+    if let Some(from) = m.rotated_from(1) {
+        rotate_rows(model, hidden, eh, r, Some(ids), &sp.offs, from)?;
+    }
+    for b in &m.bands {
+        launch(b, &b.w2, slots, hidden, l, eh, 3)?;
     }
     model.ew(
         st,
@@ -1834,6 +1956,131 @@ fn slotwise(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Re
         &[acc.into(), slots.into(), t.into(), l.into(), topk.into()],
     )
 }
+
+/// The Hadamard rotation of the rows an MLS band reads, in place: `ids` gives each row's expert (slot order), or the
+/// rows are sorted by expert, in fp16, and `offs` says where expert `from` starts.
+fn rotate_rows(
+    model: &Model,
+    x: &DeviceBuffer,
+    k: usize,
+    rows: usize,
+    ids: Option<&DeviceBuffer>,
+    offs: &DeviceBuffer,
+    from: usize,
+) -> Result<()> {
+    let name = if ids.is_some() { "nc_rot_rows" } else { "nc_rot_rows_h" };
+    model.k.get(name).launch(
+        ((k / 128) as u32, rows as u32, 1),
+        (128, 1, 1),
+        0,
+        &model.stream,
+        &[
+            x.into(),
+            (&model.signs).into(),
+            k.into(),
+            ids.map_or(Arg::U64(0), |b| b.into()),
+            offs.into(),
+            from.into(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// The grouped MoE without matrix cores (#382): the pairs sorted by expert in tiles of 16, the latent rows gathered
+/// in that order in fp16 (into `yout`, free until the second projection writes it), both projections tile by tile with each
+/// expert's weights streamed once a tile, and the weighted combine into `acc`.
+fn grouped_simd(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Result<()> {
+    let (lat, ids, wts, acc) = (&sp.c, &sp.r_ids, &sp.r_wts, &sp.acc);
+    let (offs, perm, pos, tiles, ntiles) = (&sp.offs, &sp.perm, &sp.pos, &sp.tiles, &sp.ntiles);
+    let st = &model.stream;
+    let (e, l, eh, topk) = (g.experts, g.latent, g.expert_hidden, g.top_k);
+    let p = t * topk;
+    let bt = SIMD_MOE_ROWS;
+    model.k.get("moe_sort").launch(
+        (1, 1, 1),
+        (1024, 1, 1),
+        0,
+        st,
+        &[
+            offs.into(),
+            perm.into(),
+            pos.into(),
+            tiles.into(),
+            ntiles.into(),
+            ids.into(),
+            p.into(),
+            e.into(),
+            bt.into(),
+            0i32.into(),
+            0i32.into(),
+        ],
+    )?;
+    let (hidden, y) = (&sp.hidden, &sp.yout);
+    model.k.get("nc_gather_h").launch(
+        (p as u32, 1, 1),
+        (256, 1, 1),
+        0,
+        st,
+        &[y.into(), lat.into(), perm.into(), topk.into(), p.into(), l.into()],
+    )?;
+    // at most one partial tile an expert on top of the full ones
+    let nt = p / bt + e;
+    let launch =
+        |w: &BandStack, b: &ExpertBand, out: &DeviceBuffer, x: &DeviceBuffer, n: usize, k: usize, mode: i32| {
+            model.k.get(w.kernels().1).launch(
+                (nt as u32, n.div_ceil(512) as u32, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    out.into(),
+                    x.into(),
+                    (&w.q).into(),
+                    (&w.s).into(),
+                    offs.into(),
+                    tiles.into(),
+                    ntiles.into(),
+                    n.into(),
+                    k.into(),
+                    mode.into(),
+                    g.clamp.into(),
+                    b.lo.into(),
+                    b.hi.into(),
+                ],
+            )
+        };
+    if let Some(from) = m.rotated_from(0) {
+        rotate_rows(model, y, l, p, None, offs, from)?;
+    }
+    for b in &m.bands {
+        launch(&b.w1, b, hidden, y, eh, l, 1)?;
+    }
+    if let Some(from) = m.rotated_from(1) {
+        rotate_rows(model, hidden, eh, p, None, offs, from)?;
+    }
+    for b in &m.bands {
+        launch(&b.w2, b, y, hidden, l, eh, 0)?;
+    }
+    model.k.get("moe_combine").launch(
+        (t as u32, l.div_ceil(1024) as u32, 1),
+        (256, 1, 1),
+        0,
+        st,
+        &[
+            acc.into(),
+            y.into(),
+            wts.into(),
+            pos.into(),
+            topk.into(),
+            l.into(),
+            0i32.into(),
+        ],
+    )?;
+    Ok(())
+}
+
+/// Tile rows of `nc_moe_mx4_simd` (`NC_GT_ROWS` in the kernel).
+const SIMD_MOE_ROWS: usize = 16;
 
 /// The pairs sorted by expert, the latent rows quantized to int8 per 128-group (the MXFP4 experts are not rotated)
 /// and gathered in that order, a grouped GEMM per projection with the clamped squared ReLU between, and the weighted
@@ -1893,45 +2140,40 @@ fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Res
         ],
     )?;
     // the full 64-row tiles, then each expert's remainder on 32-row tiles
-    let gemm = |out: &DeviceBuffer,
-                x: &DeviceBuffer,
-                xs: &DeviceBuffer,
-                w: &(DeviceBuffer, DeviceBuffer),
-                n: usize,
-                k: usize|
-     -> Result<()> {
-        for (name, tl, cnt, nt) in [
-            ("moe_mx4a8", tiles.addr(), ntiles.addr(), p / bm),
-            (
-                "moe_mx4a8_m32",
-                tiles.addr() + 8 * off2 as u64,
-                ntiles.addr() + 4,
-                2 * e,
-            ),
-        ] {
-            model.k.get(name).launch(
-                ((nt * n.div_ceil(128)).max(1) as u32, 1, 1),
-                (256, 1, 1),
-                0,
-                st,
-                &[
-                    out.into(),
-                    x.into(),
-                    xs.into(),
-                    (&w.0).into(),
-                    (&w.1).into(),
-                    offs.into(),
-                    Arg::U64(tl),
-                    Arg::U64(cnt),
-                    n.into(),
-                    k.into(),
-                ],
-            )?;
-        }
-        Ok(())
-    };
+    let gemm =
+        |out: &DeviceBuffer, x: &DeviceBuffer, xs: &DeviceBuffer, w: &BandStack, n: usize, k: usize| -> Result<()> {
+            for (name, tl, cnt, nt) in [
+                ("moe_mx4a8", tiles.addr(), ntiles.addr(), p / bm),
+                (
+                    "moe_mx4a8_m32",
+                    tiles.addr() + 8 * off2 as u64,
+                    ntiles.addr() + 4,
+                    2 * e,
+                ),
+            ] {
+                model.k.get(name).launch(
+                    ((nt * n.div_ceil(128)).max(1) as u32, 1, 1),
+                    (256, 1, 1),
+                    0,
+                    st,
+                    &[
+                        out.into(),
+                        x.into(),
+                        xs.into(),
+                        (&w.q).into(),
+                        (&w.s).into(),
+                        offs.into(),
+                        Arg::U64(tl),
+                        Arg::U64(cnt),
+                        n.into(),
+                        k.into(),
+                    ],
+                )?;
+            }
+            Ok(())
+        };
     let (hidden, hh, y) = (&sp.hidden, &sp.hh, &sp.yout);
-    gemm(hidden, xg, xgs, &m.w1, eh, l)?;
+    gemm(hidden, xg, xgs, &m.bands[0].w1, eh, l)?;
     // the second projection reads the hidden rows in fp16: int8 per 128-group cannot carry the squared ReLU
     model.ew(
         st,
@@ -1951,8 +2193,8 @@ fn grouped(model: &Model, sp: &Step, g: &Geometry, m: &Experts, t: usize) -> Res
             &[
                 y.into(),
                 hh.into(),
-                (&m.w2.0).into(),
-                (&m.w2.1).into(),
+                (&m.bands[0].w2.q).into(),
+                (&m.bands[0].w2.s).into(),
                 offs.into(),
                 Arg::U64(tl),
                 Arg::U64(cnt),

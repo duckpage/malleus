@@ -12,8 +12,12 @@ import argparse
 import json
 import random
 
-# Parameters of one Hy4 expert (gate|up [3072, 1536], down [1536, 1536]) and the fp16 scale per 128 weights.
-GU, DN = 3072 * 1536, 1536 * 1536
+# Parameters of one expert's two projections, and the bits of a weight's share of its scale at 4 bits (MLS4: fp16
+# per 128; MXFP4: e8m0 per 32) and below (fp16 per 128).
+FAMILIES = {
+    "hy4": (3072 * 1536, 1536 * 1536, 16 / 128),
+    "nemochonk": (4096 * 768, 768 * 4096, 8 / 32),
+}
 SCALE_BITS = 16 / 128
 
 
@@ -43,6 +47,7 @@ def main():
     ap.add_argument("--bands", default="4/4:80,3/3:176,2/3:rest")
     ap.add_argument("--layers", help="with --shuffle-test: the sparse layers, inclusive `A-B`")
     ap.add_argument("--experts", type=int, default=512)
+    ap.add_argument("--family", choices=sorted(FAMILIES), default="hy4")
     ap.add_argument("--shuffle-test", action="store_true",
                     help="every layer in three 4-bit bands with the experts shuffled: the file must compute the same")
     ap.add_argument("--seed", type=int, default=0)
@@ -51,7 +56,9 @@ def main():
 
     counts = {}
     for path in args.report:
-        for entry in json.load(open(path))["tensors"]:
+        report = json.load(open(path))
+        # calibrate.py writes {"tensors": [...]}, nemochonk_expert_calibrate.py the list itself
+        for entry in report["tensors"] if isinstance(report, dict) else report:
             t = entry.get("tensor", "")
             if "tokens_per_expert" in entry and t.endswith(".mlp.experts"):
                 counts[int(t.split(".")[2])] = entry["tokens_per_expert"]
@@ -74,13 +81,16 @@ def main():
             layers[str(li)] = {"order": order, "bands": bands}
     json.dump({"layers": layers}, open(args.out, "w"))
 
+    GU, DN, S4 = FAMILIES[args.family]
+    def cost(b):
+        return b + (S4 if b == 4 else SCALE_BITS)
     bits = 0.0
     for l in layers.values():
         for n, gu, dn in l["bands"]:
-            bits += n * (GU * (gu + SCALE_BITS) + DN * (dn + SCALE_BITS))
+            bits += n * (GU * cost(gu) + DN * cost(dn))
     params = len(layers) * args.experts * (GU + DN)
     print(f"{len(layers)} layers, {bits / params:.2f} bits per expert weight, "
-          f"{bits / 8 / 1e9:.1f} GB of routed experts (MLS4: {params * (4 + SCALE_BITS) / 8 / 1e9:.1f} GB)")
+          f"{bits / 8 / 1e9:.1f} GB of routed experts (4-bit: {params * cost(4) / 8 / 1e9:.1f} GB)")
 
 
 if __name__ == "__main__":
