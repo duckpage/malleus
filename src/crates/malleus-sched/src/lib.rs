@@ -752,6 +752,17 @@ pub const DEFAULT_DRAFT_PMIN: f32 = 0.8;
 /// 2048 patches (~15 s by that scaling) is the default; `MALLEUS_VISION_MAX_PATCHES` raises it for models whose
 /// tower can afford more.
 const DEFAULT_VISION_MAX_PATCHES: usize = 2048;
+/// NemoChonk's 14 px patches cover less, and at 2048 the small print of an A4 page is misread: ~4 s of tower on
+/// gfx1150 instead of ~2 (#395).
+const NEMOCHONK_VISION_MAX_PATCHES: usize = 4096;
+
+fn default_vision_max_patches(nemochonk: bool) -> usize {
+    if nemochonk {
+        NEMOCHONK_VISION_MAX_PATCHES
+    } else {
+        DEFAULT_VISION_MAX_PATCHES
+    }
+}
 
 /// The prompt tokens of a NemoChonk image of `rows x cols` merged patches: each row its `[IMG]`s then `[IMG_BREAK]`,
 /// `[IMG_END]` closing the last (#359).
@@ -1163,7 +1174,11 @@ impl Worker {
                 let bytes = images.next().context("more image placeholders than images")?;
                 // The tower's attention is quadratic in the patches, so the image is reduced to a patch budget
                 // instead of the 16.7 Mpx the processor would accept (~65 000 patches, hours of GPU).
-                let max_patches = env_or("MALLEUS_VISION_MAX_PATCHES", DEFAULT_VISION_MAX_PATCHES).max(1);
+                let max_patches = env_or(
+                    "MALLEUS_VISION_MAX_PATCHES",
+                    default_vision_max_patches(nemochonk.is_some()),
+                )
+                .max(1);
                 let start = expanded.len();
                 let hash = image_hash(bytes);
                 hashes.push(hash);
@@ -2301,6 +2316,13 @@ fn start_watchdog(busy_since: Arc<AtomicU64>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only NemoChonk gets the higher image cap: the other towers keep the budget they were measured at (#395).
+    #[test]
+    fn image_cap_is_per_family() {
+        assert_eq!(default_vision_max_patches(true), 4096);
+        assert_eq!(default_vision_max_patches(false), 2048);
+    }
 
     /// The pieces of a prompt tile it exactly: no gap, no overlap, never more than the quantum, one token at least.
     #[test]

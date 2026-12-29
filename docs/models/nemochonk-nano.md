@@ -108,7 +108,17 @@ scores on 99.98 % of the keys at every depth up to 128K (the worst row 99.8 %), 
 `NC_IXW=0` goes back to the f32 kernel.
 
 An image costs 1.6 s in the tower at 1944 patches (900×600, 486 prompt rows plus one break per row); the tower is
-quadratic in the patches, capped at 2048 by `MALLEUS_VISION_MAX_PATCHES`.
+quadratic in the patches, capped by `MALLEUS_VISION_MAX_PATCHES`: 4096 by default on this model. At 2048 the small
+print of a page is misread. Twelve fields copied from each of seven images of two bills (#395, gfx1150, temperature 0,
+one run each):
+
+| cap | fields right | bank account right | tower, a page | prompt read | peak GTT |
+|---|---|---|---|---|---|
+| 2048 | 70/84 | 0/7 | ~2 s | 2.4 s | not measured |
+| 4096 | 67/72, one answer cut by the thinking budget | 6/6 | ~4 s (3920 patches) | 3.5 s | 75.7 GB |
+| 8192 | 80/84 | 7/7 | ~10 s (8000 patches) | 5.7 s | 76.4 GB |
+
+An encoded image is kept (`MALLEUS_IMAGE_CACHE_MIB`), so the tower is paid once in a conversation.
 
 **MTP** (`MALLEUS_NC_MTP=1`, off by default; two drafts a round, `MALLEUS_NC_MTP_DEPTH`): every verified token is
 bit-identical to the serial step (`malleus spec-exact`). The drafts take their argmax on a 4-bit copy of the head

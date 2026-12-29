@@ -72,7 +72,7 @@ Environment=MALLEUS_PREFILL_CHUNK=8192
 # older "+8 %" was not reproduced at that chunk, issue #172). Not kept on Qwen3.6.
 #Environment=MALLEUS_DENSE_W4A4=1
 
-# Images are reduced to this many 16 px patches (2048 ≈ 15 s); the cost is quadratic.
+# Images are reduced to this many patches; the cost is quadratic. Default 2048, 4096 on NemoChonk.
 #Environment=MALLEUS_VISION_MAX_PATCHES=2048
 
 
