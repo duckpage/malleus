@@ -120,6 +120,11 @@ const NEMOCHONK: Family = Family {
     mxfp4: true,
 };
 
+/// The `mlsb<n>` of a banded file's name: `n` is the average bits an expert weight takes, scales included, rounded.
+fn band_tag(bytes: usize, weights: usize) -> Option<String> {
+    (weights > 0).then(|| format!("mlsb{}", (bytes * 8 + weights / 2) / weights))
+}
+
 /// Writes `out`: `model` with the experts of the planned layers in bands. Returns the bytes saved.
 pub fn band(
     model: &Path,
@@ -145,6 +150,7 @@ pub fn band(
     }
     let mut pieces: Vec<Piece> = Vec::new();
     let (mut before, mut after) = (0i64, 0i64);
+    let mut weights = 0usize;
     for t in g.tensors() {
         let name = t.name.as_str();
         let Some(lp) = layer_of(name).and_then(|li| plan.get(&li)) else {
@@ -192,6 +198,7 @@ pub fn band(
         before += t.size as i64;
         // MXFP4 stacks count bytes on their last axis, two weights each.
         let (n, k) = (t.shape[1], if fam.mxfp4 { 2 * t.shape[2] } else { t.shape[2] });
+        weights += ne * n * k;
         let groups = k / malleus_gguf::quant::BLOCK;
         let mut lo = 0;
         for (bi, &(count, gu_bits, dn_bits)) in lp.bands.iter().enumerate() {
@@ -248,6 +255,14 @@ pub fn band(
             bail!("plan: layer {li} is not in {}", model.display());
         }
     }
+    // As in the converter: the name is all a listing shows, so it says the experts are banded and at what size.
+    let name = out.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if let Some(tag) = band_tag(after as usize, weights).filter(|t| !name.contains(t.as_str())) {
+        log(&format!(
+            "warning: {name} carries banded experts: name it `<model>-{tag}.malleus` (`-{tag}-mls8` with the MLS8 \
+             prefill copy)"
+        ));
+    }
     let mut sink = w.begin(out)?;
     let mut buf = vec![0u8; 64 << 20];
     for p in &pieces {
@@ -283,4 +298,16 @@ pub fn band(
     }
     sink.finish()?;
     Ok(before - after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::band_tag;
+
+    #[test]
+    fn the_band_tag_rounds_the_average_bits() {
+        // 128 MXFP4 experts (4.25 bits with the scales) and 384 MLS3 (3.125) of 512: 3.41 bits
+        assert_eq!(band_tag(128 * 4352 + 384 * 3200, 512 * 8192).as_deref(), Some("mlsb3"));
+        assert_eq!(band_tag(0, 0), None);
+    }
 }
