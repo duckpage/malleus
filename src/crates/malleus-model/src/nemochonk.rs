@@ -374,6 +374,69 @@ pub(crate) struct Spec {
     tok: DeviceBuffer,
 }
 
+/// What a prompt snapshot keeps of the MTP state: its cache rows are positional like the KV, so the committed length
+/// and the rows still waiting for the head are enough to put it back in line with the session (#385).
+pub(crate) struct SpecSnap {
+    len: usize,
+    pend: usize,
+    pend_next: Vec<u32>,
+    h: DeviceBuffer,
+}
+
+impl SpecSnap {
+    pub(crate) fn bytes(&self) -> usize {
+        self.h.len()
+    }
+}
+
+impl Spec {
+    /// Every row the MTP cache holds is one the session holds, and outside a verify the pending rows close the gap.
+    fn check(&self, sess_len: usize) {
+        debug_assert!(
+            self.len <= sess_len && (self.verify.is_some() || self.len + self.pend == sess_len),
+            "nemochonk MTP out of line: {} + {} pending against a session of {sess_len}",
+            self.len,
+            self.pend
+        );
+    }
+
+    /// Back to an empty session.
+    pub(crate) fn reset(&mut self) {
+        self.len = 0;
+        self.pend = 0;
+        self.pend_next.clear();
+        self.verify = None;
+    }
+
+    pub(crate) fn new_snap(&self) -> Result<SpecSnap> {
+        Ok(SpecSnap {
+            len: 0,
+            pend: 0,
+            pend_next: Vec::new(),
+            h: DeviceBuffer::alloc(self.h.len())?,
+        })
+    }
+
+    pub(crate) fn save(&self, snap: &mut SpecSnap, st: &malleus_device::Stream) -> Result<()> {
+        ensure!(self.verify.is_none(), "snapshot during a nemochonk verify");
+        crate::session::copy_state(&mut snap.h, &self.h, st)?;
+        snap.len = self.len;
+        snap.pend = self.pend;
+        snap.pend_next = self.pend_next.clone();
+        Ok(())
+    }
+
+    pub(crate) fn restore(&mut self, snap: &SpecSnap, sess_len: usize, st: &malleus_device::Stream) -> Result<()> {
+        crate::session::copy_state(&mut self.h, &snap.h, st)?;
+        self.len = snap.len;
+        self.pend = snap.pend;
+        self.pend_next = snap.pend_next.clone();
+        self.verify = None;
+        self.check(sess_len);
+        Ok(())
+    }
+}
+
 /// Whether drafting uses the MTP head: the file carries it and `MALLEUS_NC_MTP=1` (opt-in until it is measured).
 pub(crate) fn has_draft(model: &Model) -> bool {
     model.nemochonk.as_ref().is_some_and(|w| w.mtp.is_some()) && std::env::var("MALLEUS_NC_MTP").is_ok_and(|v| v == "1")
@@ -1112,6 +1175,9 @@ pub(crate) fn forward(
     st.synchronize()?;
     sess.len += t;
     sess.next_pos += t as i64;
+    if let Some(spec) = sess.nemochonk.as_deref() {
+        spec.check(sess.len);
+    }
     Ok(logits.download(n_logits * g.vocab)?)
 }
 
@@ -1121,6 +1187,88 @@ fn gemm(model: &Model, sp: &Step, out: &DeviceBuffer, x: &DeviceBuffer, l: &Line
 
 /// A sparse MQA mixer over `t` rows at positions `pos0..`: reads `sp.x`, writes `sp.u`, appends to `cache` (K, V and
 /// the indexer key).
+/// Debug (`NC_IXW_CHECK`): the share of each row's selection the f32 scores would also pick, against `sel`.
+#[allow(clippy::too_many_arguments)]
+fn ix_check(
+    model: &Model,
+    sp: &Step,
+    ikc: &DeviceBuffer,
+    sel: &DeviceBuffer,
+    wts: &DeviceBuffer,
+    ih: usize,
+    pos0: usize,
+    t: usize,
+    n: usize,
+    topk: usize,
+) -> Result<()> {
+    let (st, k) = (&model.stream, &model.k);
+    let scores = f32s(t * n)?;
+    let reference = DeviceBuffer::alloc(t * topk * 4)?;
+    const KT: usize = 8;
+    k.get("nc_ix_score_t").launch(
+        (n.div_ceil(32 * KT) as u32, t.div_ceil(16) as u32, 1),
+        (512, 1, 1),
+        0,
+        st,
+        &[
+            (&scores).into(),
+            (&sp.e).into(),
+            wts.into(),
+            ikc.into(),
+            ih.into(),
+            pos0.into(),
+            n.into(),
+            t.into(),
+            KT.into(),
+        ],
+    )?;
+    k.get("nc_ix_topk").launch(
+        (t as u32, 1, 1),
+        (1024, 1, 1),
+        0,
+        st,
+        &[
+            (&reference).into(),
+            (&scores).into(),
+            pos0.into(),
+            n.into(),
+            topk.into(),
+        ],
+    )?;
+    st.synchronize()?;
+    let (a, b) = (sel.download::<i32>(t * topk)?, reference.download::<i32>(t * topk)?);
+    let (mut sum, mut min, mut rows) = (0f64, 1f64, 0usize);
+    for r in 0..t {
+        if pos0 + r < topk {
+            continue;
+        }
+        let mut x: Vec<i32> = a[r * topk..(r + 1) * topk].to_vec();
+        let mut y: Vec<i32> = b[r * topk..(r + 1) * topk].to_vec();
+        x.sort_unstable();
+        y.sort_unstable();
+        let (mut i, mut j, mut c) = (0, 0, 0usize);
+        while i < topk && j < topk {
+            match x[i].cmp(&y[j]) {
+                std::cmp::Ordering::Equal => (c, i, j) = (c + 1, i + 1, j + 1),
+                std::cmp::Ordering::Less => i += 1,
+                std::cmp::Ordering::Greater => j += 1,
+            }
+        }
+        let f = c as f64 / topk as f64;
+        sum += f;
+        min = min.min(f);
+        rows += 1;
+    }
+    if rows > 0 {
+        eprintln!(
+            "ixw-check pos0 {pos0} rows {rows}: overlap mean {:.5} min {:.5}",
+            sum / rows as f64,
+            min
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mqa(
     model: &Model,
@@ -1188,8 +1336,24 @@ fn mqa(
             ],
         )?;
         gemm(model, sp, &sp.e, &sp.f, &a.ix.wq, t)?;
-        // a prompt chunk scores 16 rows a block, so a key is read once per 16 queries; a step or a verify, one row
-        if t >= 16 && std::env::var("NC_IXT").map_or(true, |v| v != "0") {
+        // a prompt chunk scores on the matrix cores, 32 rows a block; a step or a verify, one row
+        if t >= 16 && ih == 4 && idim == 128 && std::env::var("NC_IXW").map_or(true, |v| v != "0") {
+            k.get("nc_ix_score_wmma").launch(
+                (n.div_ceil(256) as u32, t.div_ceil(32) as u32, 1),
+                (256, 1, 1),
+                0,
+                st,
+                &[
+                    scores.into(),
+                    (&sp.e).into(),
+                    wts.into(),
+                    ikc.into(),
+                    pos0.into(),
+                    n.into(),
+                    t.into(),
+                ],
+            )?;
+        } else if t >= 16 && std::env::var("NC_IXT").map_or(true, |v| v != "0") {
             const KT: usize = 8;
             k.get("nc_ix_score_t").launch(
                 (n.div_ceil(32 * KT) as u32, t.div_ceil(16) as u32, 1),
@@ -1299,6 +1463,9 @@ fn mqa(
                 st,
                 &[sel.into(), scores.into(), pos0.into(), n.into(), g.index_topk.into()],
             )?;
+        }
+        if t >= 16 && ih == 4 && std::env::var_os("NC_IXW_CHECK").is_some() {
+            ix_check(model, sp, ikc, sel, wts, ih, pos0, t, n, g.index_topk)?;
         }
         Some(sel)
     } else {
@@ -1662,6 +1829,7 @@ pub(crate) fn rollback(model: &Model, sess: &mut Session, n: usize) -> Result<()
     sess.next_pos -= n as i64;
     spec.pend = keep;
     spec.pend_next = toks[1..keep].to_vec();
+    spec.check(sess.len);
     crate::hy4::draft_fared(sess, n);
     Ok(())
 }

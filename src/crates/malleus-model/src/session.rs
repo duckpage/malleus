@@ -102,6 +102,8 @@ pub struct Snapshot {
     /// The state of a family that keeps its own graph in the session (Inkling-2): the position and the convolution
     /// histories. `None` for the families whose state is the buffers above.
     pub(crate) inkling2: Option<crate::inkling2::PromptSnap>,
+    /// NemoChonk's MTP position and pending rows, without which a restore leaves its cache out of line (#385).
+    pub(crate) nemochonk: Option<crate::nemochonk::SpecSnap>,
 }
 
 impl Snapshot {
@@ -113,6 +115,7 @@ impl Snapshot {
             + self.ple_state.as_ref().map_or(0, |b| b.len())
             + v(&self.idx_tk)
             + self.inkling2.as_ref().map_or(0, |p| p.bytes())
+            + self.nemochonk.as_ref().map_or(0, |p| p.bytes())
     }
 }
 
