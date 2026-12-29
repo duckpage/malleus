@@ -81,6 +81,22 @@ malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4.malleu
 malleus convert --model /models/Qwen3.8-27B --out /models/qwen38-27b-mls4-mls8.malleus --prefill-int8
 ```
 
+## Embeddings
+
+`MALLEUS_EMBED_MODEL=<id>` serves one embedding model of the models directory on `POST /v1/embeddings`
+([Qwen3-Embedding-0.6B](models/qwen3-embedding-0.6b.md) is the one carried). It runs on the CPU with its own
+threads and stays resident beside the chat model: a search neither unloads the chat model nor waits behind it. A
+directory with only an embedding model gives a server that answers embeddings alone.
+
+- `input` is a string, an array of strings, an array of token ids or an array of those, up to 2048 in a request.
+- `encoding_format` is `float` or `base64`. `dimensions` keeps the first N values and normalizes again.
+- Vectors are L2-normalized. An input past `MALLEUS_EMBED_CTX` is a `400` that names the limit, never cut.
+- Qwen3-Embedding wants an instruction before a **query**, and nothing before a passage. The server adds nothing: send
+  `Instruct: Given a web search query, retrieve relevant passages that answer the query\nQuery:<text>`.
+- `/v1/models` and `/models` list it with `"type": "embedding"` and its `dimensions`.
+
+`malleus convert` writes it in MLS4; `--embedding-bf16` keeps the original weights, in about four times the memory.
+
 ## Run profile
 
 A model's repo can publish `malleus.json` next to the weights: the settings measured for that model, one section per
@@ -94,7 +110,7 @@ window.
 ## API
 
 The same port serves two surfaces. Under `/v1` it is OpenAI- and Anthropic-compatible (`/v1/models`,
-`/v1/chat/completions`, `/v1/completions`, `/v1/messages`, `/v1/messages/count_tokens`). At the root it serves the
+`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/messages`, `/v1/messages/count_tokens`). At the root it serves the
 router shape that model-management clients speak:
 
 | Endpoint | What it answers |

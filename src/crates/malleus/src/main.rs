@@ -242,6 +242,9 @@ enum Cmd {
         /// Also store the hyper-connection mixing as MLS4 for decode, keeping the MLS8 copy for prefill
         #[arg(long)]
         hc_mls4: bool,
+        /// Embedding models: keep the bf16 weights instead of quantizing them to MLS4
+        #[arg(long)]
+        embedding_bf16: bool,
     },
     /// Validate a safetensors checkpoint against the tensor map of its family, name by name: prints the geometry,
     /// the byte inventory and every tensor that is missing, extra or has the wrong shape or dtype (issue #83)
@@ -331,6 +334,15 @@ enum Cmd {
         default_thinking: bool,
         #[arg(long, env = "MALLEUS_MAX_TOKENS", default_value_t = 8192)]
         max_tokens: usize,
+        /// Id of the embedding model `/v1/embeddings` serves from the CPU, resident beside the chat model
+        #[arg(long, env = "MALLEUS_EMBED_MODEL")]
+        embed_model: Option<String>,
+        /// Longest embedding input, in tokens
+        #[arg(long, env = "MALLEUS_EMBED_CTX", default_value_t = 8192)]
+        embed_ctx: usize,
+        /// CPU threads of the embedding model (default: half the cores)
+        #[arg(long, env = "MALLEUS_EMBED_THREADS")]
+        embed_threads: Option<usize>,
     },
     /// Inspect a converted DFlash speculative draft: geometry, context layers, block and verify width
     DraftInfo {
@@ -855,7 +867,7 @@ fn default_model_path(dir: &Path, default_model: Option<&str>) -> Option<PathBuf
         .ok()?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "malleus"));
+        .filter(|p| p.extension().is_some_and(|x| x == "malleus") && !malleus_embed::is_embedding(p));
     match (files.next(), files.next()) {
         (Some(one), None) => Some(one),
         _ => None,
@@ -2729,7 +2741,14 @@ type ChatMap = HashMap<Arc<str>, Arc<malleus_chat::Chat>>;
 /// Builds the catalog the server exposes and loads each model's tokenizer once. Every entry comes from a
 /// `*.malleus` file directly under `MALLEUS_MODELS_DIR`; a broken file is skipped with a warning. The default is
 /// `MALLEUS_DEFAULT_MODEL` when set, otherwise the only model when the directory holds exactly one.
-fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -> Result<(Arc<Catalog>, ChatMap)> {
+///
+/// Embedding models are not chat models and stay out of it; with `embeddings` served, it may be empty.
+fn build_catalog(
+    models_dir: &Path,
+    ctx: usize,
+    default_model: Option<String>,
+    embeddings: bool,
+) -> Result<(Arc<Catalog>, ChatMap)> {
     let dir = models_dir
         .canonicalize()
         .with_context(|| format!("models directory {}", models_dir.display()))?;
@@ -2740,6 +2759,9 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
     let mut specs: Vec<ModelSpec> = Vec::new();
     let mut chats: ChatMap = HashMap::new();
     for path in paths {
+        if malleus_embed::is_embedding(&path) {
+            continue;
+        }
         let id = path
             .file_stem()
             .and_then(|s| s.to_str())
@@ -2810,6 +2832,9 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
         chats.insert(spec.id.clone(), Arc::new(chat));
         specs.push(spec);
     }
+    if specs.is_empty() && embeddings && default_model.is_none() {
+        return Ok((Arc::new(Catalog::empty()), chats));
+    }
     if specs.is_empty() {
         bail!("no loadable models found under {}", dir.display());
     }
@@ -2822,6 +2847,34 @@ fn build_catalog(models_dir: &Path, ctx: usize, default_model: Option<String>) -
     Ok((catalog, chats))
 }
 
+/// The embedding model of `serve` (#390).
+struct EmbedArgs {
+    id: String,
+    ctx: usize,
+    threads: Option<usize>,
+}
+
+fn load_embedder(dir: &Path, a: &EmbedArgs) -> Result<Arc<malleus_embed::Embedder>> {
+    let path = malleus_sched::catalog::files_in(dir)?
+        .into_iter()
+        .find(|p| p.file_stem().and_then(|s| s.to_str()) == Some(&a.id))
+        .with_context(|| format!("embedding model `{}` is not in {}", a.id, dir.display()))?;
+    let threads = a
+        .threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)));
+    let t0 = Instant::now();
+    let e = malleus_embed::Embedder::load(&path, a.ctx, threads)?;
+    eprintln!(
+        "embeddings: {} on {} CPU threads, {} dimensions, up to {} tokens an input (loaded in {:.1}s)",
+        e.id,
+        e.threads(),
+        e.dimensions(),
+        e.ctx,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(Arc::new(e))
+}
+
 fn serve(
     models_dir: Option<PathBuf>,
     default_model: Option<String>,
@@ -2831,6 +2884,7 @@ fn serve(
     ctx: usize,
     default_thinking: bool,
     max_tokens: usize,
+    embed: Option<EmbedArgs>,
 ) -> Result<()> {
     let models_dir = models::Layout::resolve(models_dir.as_deref())?;
     // The default model's run profile and the automatic context are settled here, before the catalog, the engine
@@ -2839,6 +2893,8 @@ fn serve(
     if let Some(p) = &first {
         apply_profile(p)?;
     }
+    // Before the automatic context and the chat model: their memory plan must see what this one took.
+    let embedder = embed.as_ref().map(|a| load_embedder(models_dir.dir(), a)).transpose()?;
     let ctx = if ctx == 0 {
         let p = first
             .as_ref()
@@ -2847,7 +2903,7 @@ fn serve(
     } else {
         ctx
     };
-    let (catalog, chats) = build_catalog(models_dir.dir(), ctx, default_model)?;
+    let (catalog, chats) = build_catalog(models_dir.dir(), ctx, default_model, embedder.is_some())?;
     // Shared locks on every model of the directory, held for as long as this process serves: `malleus remove` and a
     // `pull` that would replace a file take the same lock exclusively and so refuse one that is loaded.
     let _in_use = models::lock_all(&models_dir)?;
@@ -2864,7 +2920,7 @@ fn serve(
         default_thinking,
         max_tokens_default: max_tokens,
     };
-    let app = malleus_api::router(engine, catalog.clone(), chats, cfg);
+    let app = malleus_api::router(engine, catalog.clone(), chats, embedder, cfg);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -4958,6 +5014,9 @@ fn main() -> Result<()> {
             ctx,
             default_thinking,
             max_tokens,
+            embed_model,
+            embed_ctx,
+            embed_threads,
         } => serve(
             models_dir.or_else(|| dir.map(Path::to_path_buf)),
             default_model,
@@ -4967,6 +5026,11 @@ fn main() -> Result<()> {
             ctx,
             default_thinking,
             max_tokens,
+            embed_model.filter(|id| !id.is_empty()).map(|id| EmbedArgs {
+                id,
+                ctx: embed_ctx,
+                threads: embed_threads,
+            }),
         )?,
         Cmd::DraftInfo { model } => draft_info(&model)?,
         Cmd::DraftVocab { model, out } => draft_vocab(&model, &out)?,
@@ -5005,6 +5069,7 @@ fn main() -> Result<()> {
             expert_mls2,
             mls2_down,
             hc_mls4,
+            embedding_bf16,
         } => {
             let mls3_layers = match expert_mls3.as_str() {
                 "family" => malleus_convert::Mls3Layers::Family,
@@ -5043,6 +5108,7 @@ fn main() -> Result<()> {
                 mls2_layers,
                 mls2_down,
                 hc_mls4,
+                embedding_bf16,
             };
             if out.extension().and_then(|e| e.to_str()) != Some(malleus_gguf::gguf::EXTENSION) {
                 eprintln!(

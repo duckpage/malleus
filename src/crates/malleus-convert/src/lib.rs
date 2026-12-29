@@ -16,6 +16,7 @@ pub mod band;
 pub mod codebook;
 pub mod deepseek;
 pub mod dequant;
+pub mod embedding;
 pub mod grid;
 pub mod nemochonk;
 pub mod tekken;
@@ -108,6 +109,8 @@ pub struct Options {
     /// Decode then reads 4 bit per weight instead of 8 on the 0.78 GB per token the mixing costs; `prefill` keeps
     /// working unchanged because `gemm_i8_hcmix` and `gemm_i8_sk` have no int4 form.
     pub hc_mls4: bool,
+    /// Keep an embedding model at bf16 instead of MLS4: the reference's vectors, in three times the memory (#390).
+    pub embedding_bf16: bool,
 }
 
 /// The attention projections `--int8-attn` keeps at 8 bits: `all`, or the subset that reads the residual stream
@@ -1127,6 +1130,9 @@ pub fn convert(model_dir: &Path, out: &Path, opts: &Options, log: &dyn Fn(&str))
     if nemochonk::is_release(model_dir) {
         return nemochonk::convert(model_dir, out, opts.prefill_int8, opts.mls4_from.as_deref(), log);
     }
+    if embedding::is_release(model_dir) {
+        return embedding::convert(model_dir, out, opts.embedding_bf16, log);
+    }
     let st = SafeTensors::open_dir(model_dir)?;
     let mut names: Vec<String> = st.names().into_iter().map(String::from).collect();
     names.sort();
@@ -1522,6 +1528,7 @@ mod tests {
             mls2_layers: Mls2Layers::Off,
             mls2_down: false,
             hc_mls4: false,
+            embedding_bf16: false,
         }
     }
 

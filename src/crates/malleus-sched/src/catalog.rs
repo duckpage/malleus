@@ -168,6 +168,15 @@ impl Catalog {
         })
     }
 
+    /// No chat model at all: a server that only answers `/v1/embeddings`.
+    pub fn empty() -> Self {
+        Catalog {
+            entries: Vec::new(),
+            by_id: HashMap::new(),
+            default: None,
+        }
+    }
+
     pub fn entries(&self) -> &[Arc<ModelSpec>] {
         &self.entries
     }

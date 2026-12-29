@@ -19,6 +19,7 @@ malleus-gguf.workspace = true
 malleus-model.workspace = true
 malleus-chat.workspace = true
 malleus-convert.workspace = true
+malleus-embed.workspace = true
 malleus-sched.workspace = true
 malleus-api.workspace = true
 tokio.workspace = true

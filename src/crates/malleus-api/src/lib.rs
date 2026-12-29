@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod embeddings;
 mod history;
 pub mod text;
 
@@ -12,6 +13,7 @@ use axum::{Json, Router};
 use base64::Engine as _;
 use futures_util::stream::Stream;
 use malleus_chat::{Chat, RenderOptions, StreamDecoder};
+use malleus_embed::Embedder;
 use malleus_sched::{
     Catalog, Engine, Event, Finish, FinishReason, ModelSpec, ModelState, RepeatGuard, Request, Sampling,
 };
@@ -39,17 +41,29 @@ pub struct AppState {
     pub catalog: Arc<Catalog>,
     /// Tokenizer and chat template of every catalog entry, loaded once at startup.
     pub chats: HashMap<Arc<str>, Arc<Chat>>,
+    /// The model of `/v1/embeddings`, when one is served.
+    pub embedder: Option<Arc<Embedder>>,
+    /// One group of texts at a time on the embedding threads, first come first served.
+    embed_turn: tokio::sync::Semaphore,
     pub cfg: Config,
     counter: AtomicU64,
 }
 
 type Shared = Arc<AppState>;
 
-pub fn router(engine: Engine, catalog: Arc<Catalog>, chats: HashMap<Arc<str>, Arc<Chat>>, cfg: Config) -> Router {
+pub fn router(
+    engine: Engine,
+    catalog: Arc<Catalog>,
+    chats: HashMap<Arc<str>, Arc<Chat>>,
+    embedder: Option<Arc<Embedder>>,
+    cfg: Config,
+) -> Router {
     let st = Arc::new(AppState {
         engine,
         catalog,
         chats,
+        embedder,
+        embed_turn: tokio::sync::Semaphore::new(1),
         cfg,
         counter: AtomicU64::new(0),
     });
@@ -67,6 +81,7 @@ pub fn router(engine: Engine, catalog: Arc<Catalog>, chats: HashMap<Arc<str>, Ar
         .route("/props", get(router_props))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/completions", post(completions))
+        .route("/v1/embeddings", post(embeddings::embeddings))
         .route("/v1/messages", post(anthropic_messages))
         .route("/v1/messages/count_tokens", post(anthropic_count_tokens))
         .layer(DefaultBodyLimit::max(64 << 20))
@@ -112,6 +127,11 @@ fn available(st: &AppState) -> String {
 /// a 404 with the list. The tokenizer is part of the resolution so every later step uses the selected model's one.
 fn resolve_model(st: &AppState, body: &Value) -> Result<Resolved, ApiError> {
     let requested = body["model"].as_str().filter(|s| !s.is_empty());
+    if let Some(e) = &st.embedder
+        && requested == Some(e.id.as_str())
+    {
+        return Err(bad(format!("`{}` is an embedding model: use /v1/embeddings", e.id)));
+    }
     let spec = match requested {
         Some(id) => st
             .catalog
@@ -214,6 +234,7 @@ footer{{margin-top:2.5rem;color:#888;font-size:.85rem;border-top:1px solid #eee;
 <li><code>GET /v1/models</code> &mdash; the models available here</li>
 <li><code>GET /models</code> &mdash; the same catalog with per-model status, plus <code>/models/load</code>, <code>/models/unload</code> and <code>/models/sse</code></li>
 <li><code>POST /v1/chat/completions</code> &mdash; chat, OpenAI schema (streaming, tools)</li>
+<li><code>POST /v1/embeddings</code> &mdash; text embeddings, OpenAI schema (when an embedding model is served)</li>
 <li><code>POST /v1/messages</code> &mdash; chat, Anthropic schema</li>
 <li><code>POST /v1/messages/count_tokens</code> &mdash; token counting</li>
 </ul>
@@ -229,6 +250,7 @@ async fn health(State(st): State<Shared>) -> Json<Value> {
         "queued": st.engine.queued.load(Ordering::Relaxed),
         "model": st.engine.loaded().map(|s| s.id.to_string()),
         "loading": st.engine.loading().map(|s| s.id.to_string()),
+        "embedding_model": st.embedder.as_ref().map(|e| e.id.clone()),
     }))
 }
 
@@ -245,7 +267,13 @@ async fn models(State(st): State<Shared>, h: HeaderMap) -> Result<Json<Value>, A
     check_auth(&st, &h)?;
     Ok(Json(json!({
         "object": "list",
-        "data": st.catalog.entries().iter().map(|s| model_json(s)).collect::<Vec<_>>(),
+        "data": st
+            .catalog
+            .entries()
+            .iter()
+            .map(|s| model_json(s))
+            .chain(st.embedder.iter().map(|e| embeddings::model_json(e)))
+            .collect::<Vec<_>>(),
     })))
 }
 
@@ -255,6 +283,9 @@ async fn model(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<Value>, ApiError> {
     check_auth(&st, &h)?;
+    if let Some(e) = st.embedder.as_ref().filter(|e| e.id == id) {
+        return Ok(Json(embeddings::model_json(e)));
+    }
     let spec = st
         .catalog
         .get(&id)
@@ -359,6 +390,7 @@ async fn router_models(State(st): State<Shared>, h: HeaderMap) -> Result<Json<Va
             .entries()
             .iter()
             .map(|s| router_entry(&st, s, &status))
+            .chain(st.embedder.iter().map(|e| embeddings::router_entry(e)))
             .collect::<Vec<_>>(),
     })))
 }

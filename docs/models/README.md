@@ -23,6 +23,7 @@ run profile carries `malleus.json` next to its weights.
 | [Ornith-1.5-35B-A3B](ornith-15-35b-a3b.md) — text + images, 256K | `ornith-15-35b-a3b-mls4.malleus` | 20.3 GB | gfx1150, gfx1151 | MLS4 | 128K: prefill 20 %, decode 45 % of fresh; recall at 109K (gfx1150) |
 | [Ornith-1.5-122B](ornith-15-122b.md) — text + images, 256K | `ornith-15-122b-mls4.malleus` | 66.8 GB | gfx1150, gfx1151 (expert cache) | MLS4 | not measured |
 | [Qwen3.8-27B](qwen38-27b.md) — dense, text + images | `qwen38-27b-mls4.malleus` | 17.6 GB | gfx1150, gfx1151 | MLS4 | not measured |
+| [Qwen3-Embedding-0.6B](qwen3-embedding-0.6b.md) — text embeddings, 32K native | `qwen3-embedding-0.6b-mls4.malleus` | 0.32 GB | the CPU, beside any GPU model | MLS4 RTN | not measured |
 
 In production today: Inkling-2-Mini at `MALLEUS_CTX=131072` and Qwen3.8-Flash-Next at `MALLEUS_CTX=524288`, with
 Ornith-1.5-35B-A3B served as the fallback.
