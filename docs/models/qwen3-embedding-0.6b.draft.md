@@ -21,9 +21,21 @@ Measured on 2026-12-29 with branch `feat/embeddings`, single runs. The reference
 f32 (`scripts/embed_ref.py`). Recall is `bench/embed_recall.py`: 24 Italian and English questions over 40 short passages, a
 small set that shows a large loss and not a small one.
 
+Beside a chat model in the same process, NemoChonk-Nano-95B-A7B on gfx1150 (Ryzen AI 9 HX PRO 370, 8 embedding threads, MLS4,
+`bench/embed_beside_chat.py`, medians of 3 interleaved runs). The chat pays only while texts are being indexed, and its
+greedy text does not change:
+
+| | embedder idle | under a continuous indexing load |
+|---|---|---|
+| chat decode, 25-token prompt | 18.0 tok/s | 16.4 tok/s |
+| chat decode, 8K prompt | 17.0 tok/s | 16.7 tok/s |
+| chat prefill, 8K prompt | 451 tok/s | 394 tok/s |
+
+One short query takes 0.6 s alone, 1.2 s while the chat model decodes and 1.1 s during its prefill.
+
 Vectors of the two files are not interchangeable: index and search with the same one.
 
 ## Open items (#390)
 
 - A calibrated MLS4 or an MLS8 file, to close the distance from bf16.
-- Speed at depth, and the cost to a chat model decoding on the same machine, are not measured.
+- The cost to a chat model past 8K, and on gfx1151 and gfx90c, is not measured.

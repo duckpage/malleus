@@ -92,11 +92,12 @@ _, _, before = embed([probe])
 for depth in map(int, a.depth.split(",")):
     _, t = chat(depth, max_tokens=1)
     print(f"depth {depth}: prompt {t['prompt_n']} tokens, prefill {t['prompt_per_second']:.0f} tok/s", flush=True)
-    idle, busy, rates, texts = [], [], [], set()
+    idle, busy, rates, texts, again = [], [], [], set(), []
     for _ in range(a.rounds):
         text, t = chat(depth)
         texts.add(text)
         idle.append(t["predicted_per_second"])
+        again.append(t["prompt_n"])
         with Load() as load:
             text, t = chat(depth)
         texts.add(text)
@@ -106,7 +107,7 @@ for depth in map(int, a.depth.split(",")):
     same = len(texts) == 1
     ok &= same
     print(f"  decode idle {[round(x, 1) for x in idle]} loaded {[round(x, 1) for x in busy]} tok/s: {100 * (b / i - 1):+.1f} %"
-          f"; indexing {statistics.median(rates):.0f} tok/s; same text: {same}", flush=True)
+          f"; indexing {statistics.median(rates):.0f} tok/s; same text: {same}; prompt tokens not in the cache {again}", flush=True)
 
 if a.decode_only:
     print("OK" if ok else "FAILED")
