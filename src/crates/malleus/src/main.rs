@@ -2893,6 +2893,8 @@ fn serve(
     if let Some(p) = &first {
         apply_profile(p)?;
     }
+    // Before the automatic context and the chat model: their memory plan must see what this one took.
+    let embedder = embed.as_ref().map(|a| load_embedder(models_dir.dir(), a)).transpose()?;
     let ctx = if ctx == 0 {
         let p = first
             .as_ref()
@@ -2901,8 +2903,6 @@ fn serve(
     } else {
         ctx
     };
-    // Before the chat model, whose memory plan must see what this one took.
-    let embedder = embed.as_ref().map(|a| load_embedder(models_dir.dir(), a)).transpose()?;
     let (catalog, chats) = build_catalog(models_dir.dir(), ctx, default_model, embedder.is_some())?;
     // Shared locks on every model of the directory, held for as long as this process serves: `malleus remove` and a
     // `pull` that would replace a file take the same lock exclusively and so refuse one that is loaded.
